@@ -1,5 +1,31 @@
 # Changelog
 
+## 5.2.1 — CORS false-positive fix + Spring Actuator secret extraction (2026)
+
+Found by a live `--full` scan that produced **21 "High CORS EXPLOITABLE"** findings —
+including the site reflecting its **own** origin (normal, not a bug).
+
+Fixed
+- **CORS false positives.** `check_cors` now: exact-matches `acao == origin` (no
+  substring confusion), **never reports same-origin reflection**, dedupes to ≤1
+  finding per class (arbitrary-foreign / null / wildcard), and labels a reflected
+  foreign origin as "needs sensitive-data confirmation — a health/empty/public
+  endpoint is not reportable." The pipeline collapses host-wide behaviour into one
+  finding that lists the affected endpoints. **21 → 2** on the same target.
+- CORS exploitation verdict no longer auto-prints "✅ EXPLOITABLE"; it's now a
+  `manual` verdict requiring a logged-in confirmation.
+
+Added
+- **`audit_actuator()`** — pulls `/actuator/env`, `/actuator/configprops`,
+  `/actuator/heapdump` (and non-`/actuator` variants), extracts leaked DB
+  credentials / AWS keys / tokens (values **masked**), reports Critical only when a
+  real secret value is present. Covers the classic "AWS RDS creds via Actuator".
+- Endpoint sweep: JavaMelody `/monitoring`, Hawtio, Druid, Nacos, Eureka, Hystrix,
+  Tomcat `/manager/html`, and more actuator endpoints.
+- FRAMEWORK_MAP: actuator, crlf, rce, nosqli, access-bypass, cve-feed.
+- Tests: +6 (CORS same-origin/exact-match/dedupe, actuator extraction + masking,
+  sweep paths). 66 pass.
+
 ## 5.2.0 — more CVEs + CRLF + environment/research pass (2026)
 
 Added
