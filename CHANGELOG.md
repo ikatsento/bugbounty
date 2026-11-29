@@ -1,5 +1,33 @@
 # Changelog
 
+## 5.4.0 — SPA API-surface discovery + unauth data-exposure verdict (2026)
+
+Driven by a live engagement against an Angular/Module-Federation SPA behind
+Akamai, where the scanner reported 11 bogus "High" findings (all the app-shell
+catch-all) and every manual API guess hit the SPA index instead of the real API.
+
+Added / changed
+- **SPA runtime-config discovery** — `discover_spa_api_surface()` reads
+  `assets/config*.json`, `mf-manifest.json`, Angular `environment.json`, etc. to
+  recover the **real API base** of a modern SPA (it lives in runtime config, not
+  the minified bundle). Surfaces are added to the endpoint list.
+- **Unauthenticated data-exposure verdict** — `data_exposure_verdict()` fetches
+  every unauth-reachable resource and scans each body for **PII** (email, phone,
+  Serbian JMBG, IBAN, card, name, DOB, address, balance) and **credentials**
+  (password, JWT, AWS/GCP/Stripe keys, private key, DB conn string, DSN). New
+  main-flow section **18b** prints a per-host verdict; Sentry DSN is correctly
+  classified Info (public-by-design), not a credential leak.
+- **SSRF-surface detection from config** — a server-side URL-fetch param declared
+  in runtime config (e.g. `/mediaproxy/?url=`) is flagged as an SSRF candidate.
+- **`_fetch_text()`** — forces `Accept-Encoding: identity` and transparently
+  gzip/brotli/deflate-decompresses bodies. Fixes silent JSON-parse failures where
+  `http_get` returned raw compressed bytes.
+- **FIX: path-normalisation ACL bypass is now SPA-baseline aware.** A variant 200
+  whose body matches the app-shell catch-all is no longer reported as an
+  access-control bypass — this removes the `.env%2f -> 200` false-positive class.
+- **`spa_api_probe.py`** — standalone + importable version of the discovery +
+  baseline-aware endpoint prober (`-H`, `--methods`, `--json`).
+
 ## 5.3.0 — deep coverage: every subdomain, every folder, exposed creds (2026)
 
 Addressed the core complaint that the scanner wasn't checking the whole site
