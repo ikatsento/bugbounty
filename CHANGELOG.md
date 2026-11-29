@@ -1,5 +1,80 @@
 # Changelog
 
+## 5.1.0 — deep active injection + fresh-CVE grabbing (2026)
+
+Root-caused why real scans "gave nothing": the v4.x detectors only probed the
+base URL and param names visible in ONE page, and whole classes (SQLi, command
+injection, active NoSQLi/LFI) were missing. Fixed both.
+
+Added
+- **Deep injection engine (`--deep`).** Takes the WHOLE discovered parameter
+  surface (wayback + param-mine + JS endpoints + live hosts; synthesises test
+  URLs from mined param names when a host exposes none) and actively tests every
+  parameter:
+  - **SQLi** — error-based (DB-error fingerprint, confirmed by a balanced quote
+    removing the error), boolean-based (TRUE≈baseline / FALSE differs), time-based
+    (Welch t-stat > 3 over interleaved samples; `--active` only).
+  - **OS command injection** — time-based + OOB (`--active` only) → Critical.
+  - **NoSQLi** — Mongo operator injection `[$ne]/[$gt]/[$regex]` differential.
+  - **LFI / path traversal** — reported only when real file content returns
+    (`root:x:0:0`, `win.ini`, base64-decoded `<?php`).
+  - **open redirect** — confirmed by an off-site `Location` header.
+  - **SSRF** — OOB callback with a unique token (`--active`).
+  - **reflected XSS + SSTI** — now run across every parameterised URL, not just base.
+  Intrusive probes (time-based, command-injection, OOB) fire **only** under `--active`.
+- **`--cve-feed`** — live NVD API 2.0 feed: fresh CVE leads keyed to each detected
+  technology. Only generic product names (e.g. `nginx`) leave the host.
+- **nuclei runner** now includes the `cve` tag (+ `takeover`, `default-login`,
+  `intrusive`); **`--update-templates`** grabs the newest templates first. Timeout
+  raised 240s→600s for the larger CVE set.
+- **403 bypass** — WebDAV verbs (`PROPFIND/MOVE/COPY/MKCOL/LOCK`) added to method
+  tampering (per 2025 403-bypass write-ups + HackTricks).
+- `--redteam` / `--full` now include `--deep` and the CVE feed.
+
+Tests
+- +10 in `tests/test_bypass.py` (SQL-error signature, LFI confirmation, Welch-t,
+  param builders, CVSS parsing, target synthesis incl. base-query fix, active-gate
+  on cmdi, CVE-feed stopwords, WebDAV verbs). 58 pass.
+
+Sources (public, 2024-2026): the 403-bypass write-ups and methodology blogs are
+listed in the README "Sources & credits" section.
+
+## 5.0.0 — manual-methods + WAF/403 bypass overhaul (2026)
+
+The tool was automation-only and missed bypasses that a Burp user finds by hand.
+v5.0 closes both gaps.
+
+Added
+- **403/401 bypass engine, status-change aware.** `detect_access_control_bypass`
+  no longer requires a 200 to flag a bypass. A denied `403/401` baseline that
+  turns into `302/301/307/308/405/500/…` on a mutated request is now reported
+  (Medium, "needs manual proof") — the classic **403→302** tell that a different,
+  less-protected code path was reached. A genuine 200-with-content bypass stays
+  High. Both re-confirm on a second request to suppress edge noise.
+- **HTTP method tampering** (GET→POST/PUT/PATCH/DELETE/OPTIONS/TRACE/CONNECT/`FOO`),
+  **~37 path-normalisation variants** (was 10), **trusted-proxy header combos**
+  (`True-Client-IP`, `CF-Connecting-IP`, `Forwarded`, X-Original-URL pairs).
+- Every candidate emits copy-paste **curl + ffuf one-liners**.
+- **`--manual` / `*_MANUAL.md` playbook** — per-target by-hand checklist: recon→
+  content→triage pipeline, the 403→302 bypass matrix, per-class recipes (IDOR,
+  SSRF, XSS, SQLi/NoSQLi, SSTI, XXE, upload, open-redirect, CORS, JWT, GraphQL,
+  MFA/rate-limit) with one-liners (curl/ffuf/sqlmap/dalfox/nuclei/wscat), a
+  red-team chaining matrix, the OOB gate, and the "never submit alone" list.
+- **`--tools`** — audits 20 offensive CLIs (subfinder, httpx, katana, gau, gf,
+  ffuf, dalfox, sqlmap, ghauri, nuclei, dnsx, naabu, arjun, interactsh, …),
+  prints install hints + target-wired one-liners for the missing ones.
+- **`--redteam`** — bundle: `--full` + `--manual` + all bypass modules + TLS
+  downgrade, red-team framed.
+- `fingerprint_waf`: 12 more vendors (Azure Front Door, Fastly, GCP Armor,
+  Wallarm, Reblaze, DDoS-Guard, Radware, …) and evaluation-ordered bypass tips
+  (encoding → parser-quirk → protocol → vendor rule).
+
+Tests
+- +7 in `tests/test_bypass.py` (status-change logic, expanded matrices, curl
+  builder, tool audit shape, playbook rendering, chaining matrix). 48 pass.
+- Pinned contracts unchanged: `path_bypass_variants` invariants, single-header
+  `HEADER_BYPASS_SETS`, and `_candidate_bypass` 200-only semantics all preserved.
+
 ## 4.10.0 — false-positive fixes found on a live target (2026)
 
 Running v4.8 `--full` against a live Cloudflare/Next.js host (that 308-redirects
