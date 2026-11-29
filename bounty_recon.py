@@ -5,6 +5,22 @@ bounty_recon.py — All-in-one Bug Bounty Recon, Scanner & AI Triage
 Version : see VERSION constant below (single source of truth)
 License : MIT
 
+New in v5.2 (more CVEs + CRLF + env/research pass, 2026):
+  ✦ CVE fingerprints        — +10 recent high-impact pre-auth products: GitLab
+                             (CVE-2023-7028), Jenkins (CVE-2024-23897), Confluence
+                             (CVE-2023-22515/22518), Ivanti Connect Secure
+                             (CVE-2023-46805/CVE-2024-21887/CVE-2025-22457), Fortinet
+                             FortiOS SSL-VPN (CVE-2024-55591), PaperCut
+                             (CVE-2023-27350), Adobe ColdFusion (CVE-2023-26360),
+                             SonicWall SMA1000 (CVE-2025-23006), Grafana
+                             (CVE-2021-43798), Cisco ISE (CVE-2025-20337). Each is a
+                             product fingerprint — confirm the version before claiming.
+  ✦ CRLF / HTTP header injection — new deep check (`deep_crlf_param`), confirmed only
+                             when the injected header shows up in the RESPONSE (6
+                             encodings incl. unicode %E5%98%8A and double-encoding).
+  ✦ Grounded in a fresh 2024-2026 source pass (perimeter-CVE briefings, HackTricks
+                             CRLF, OWASP WSTG) — see README Sources.
+
 New in v5.1 (deep active injection + fresh-CVE grabbing, 2026):
   ✦ WHY SCANS RETURNED NOTHING, FIXED — the v4.x detectors only probed the base
     URL and a few param names visible in ONE page, so a target whose homepage has
@@ -243,7 +259,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.1.0"
+VERSION  = "5.2.0"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -640,6 +656,59 @@ CVE_CHECKS = [
      "match":['"slug"','"link"','"avatar_urls"','"_links"'],
      "detail":"WordPress REST API leaks user accounts — user enumeration possible",
      "remediation":"Disable user endpoint: add_filter('rest_endpoints', ...) or use plugin."},
+    # ── v5.2: recent high-impact pre-auth products (fingerprint → version-dependent CVE) ──
+    # These detect the PRODUCT; confirm the exact version is in the vulnerable range
+    # (advisory / CISA KEV) before claiming the CVE.
+    {"cve":"CVE-2023-7028","product":"GitLab","severity":"Critical",
+     "paths":["/users/sign_in","/users/password/new"],
+     "match":["GitLab","gon.","_gitlab_session"],
+     "detail":"GitLab detected — CVE-2023-7028 (account takeover via password-reset email to attacker address, 16.1–16.7).",
+     "remediation":"Upgrade GitLab to 16.7.2/16.6.4/16.5.6+; require MFA; audit reset logs."},
+    {"cve":"CVE-2024-23897","product":"Jenkins","severity":"Critical",
+     "paths":["/login","/","/cli"],
+     "match":["Jenkins","X-Jenkins","jenkins-session","hudson"],
+     "detail":"Jenkins detected — CVE-2024-23897 (CLI arbitrary file read, pre-auth → secrets → RCE) for ≤2.441 / LTS ≤2.426.2.",
+     "remediation":"Upgrade Jenkins to 2.442 / LTS 2.426.3+; disable CLI; restrict anonymous read."},
+    {"cve":"CVE-2023-22515","product":"Atlassian Confluence","severity":"Critical",
+     "paths":["/login.action","/setup/setupadministrator.action","/server-info.action"],
+     "match":["Confluence","Atlassian","confluence-base-url","com.atlassian"],
+     "detail":"Confluence detected — CVE-2023-22515/22518 (broken access control → admin creation; improper authz → data wipe/RCE).",
+     "remediation":"Upgrade to a fixed Confluence Data Center/Server release; block /setup/* at the edge."},
+    {"cve":"CVE-2024-21887","product":"Ivanti Connect Secure","severity":"Critical",
+     "paths":["/dana-na/auth/url_default/welcome.cgi","/dana-na/","/api/v1/configuration"],
+     "match":["Pulse Secure","Ivanti","dana-na","Connect Secure","welcome.cgi"],
+     "detail":"Ivanti/Pulse Connect Secure detected — CVE-2023-46805 + CVE-2024-21887 (auth-bypass + command injection → pre-auth RCE); also CVE-2025-22457.",
+     "remediation":"Apply Ivanti patches + run the Integrity Checker Tool; rotate all secrets after exposure."},
+    {"cve":"CVE-2024-55591","product":"Fortinet FortiOS SSL-VPN","severity":"Critical",
+     "paths":["/remote/login","/remote/fgt_lang","/login"],
+     "match":["fortigate","forticlient","fortinet","/remote/login"],
+     "detail":"Fortinet FortiOS/FortiGate SSL-VPN detected — CVE-2024-55591 (websocket auth bypass → super-admin); also FortiWeb CVE-2025-25257.",
+     "remediation":"Upgrade FortiOS per FG-IR advisory; restrict mgmt interface; disable SSL-VPN if unused."},
+    {"cve":"CVE-2023-27350","product":"PaperCut MF/NG","severity":"Critical",
+     "paths":["/app","/app?service=page/SetupCompleted","/admin"],
+     "match":["PaperCut","papercut","SetupCompleted"],
+     "detail":"PaperCut MF/NG detected — CVE-2023-27350 (auth bypass → RCE via scripting) for <20.1.7/21.2.11/22.0.9.",
+     "remediation":"Upgrade PaperCut; restrict admin to internal; block external /app."},
+    {"cve":"CVE-2023-26360","product":"Adobe ColdFusion","severity":"Critical",
+     "paths":["/CFIDE/administrator/","/CFIDE/adminapi/","/cf_scripts/scripts/ajax/"],
+     "match":["ColdFusion","CFIDE","Adobe ColdFusion"],
+     "detail":"Adobe ColdFusion detected — CVE-2023-26360 (improper access control → arbitrary file read / RCE, pre-auth).",
+     "remediation":"Apply ColdFusion update; block /CFIDE/administrator externally."},
+    {"cve":"CVE-2025-23006","product":"SonicWall SMA 1000","severity":"Critical",
+     "paths":["/","/cgi-bin/welcome","/__api__/v1/logon"],
+     "match":["SonicWall","Virtual Office","sma1000","Appliance Management Console"],
+     "detail":"SonicWall SMA1000 detected — CVE-2025-23006 (pre-auth deserialization → RCE). Confirm firmware version.",
+     "remediation":"Apply SonicWall patch; restrict AMC/management interfaces to trusted networks."},
+    {"cve":"CVE-2021-43798","product":"Grafana","severity":"High",
+     "paths":["/login","/api/health"],
+     "match":["Grafana","grafana_session","grafanaBootData"],
+     "detail":"Grafana detected — CVE-2021-43798 (plugin path traversal → arbitrary file read) for 8.0.0–8.3.0; also check anon-access misconfig.",
+     "remediation":"Upgrade Grafana ≥8.3.1; disable anonymous org access; restrict /public/plugins."},
+    {"cve":"CVE-2025-20337","product":"Cisco ISE","severity":"Critical",
+     "paths":["/admin/login.jsp","/admin/"],
+     "match":["Identity Services Engine","Cisco ISE","ciscoise"],
+     "detail":"Cisco Identity Services Engine detected — CVE-2025-20337 (pre-auth RCE as root). Confirm version against advisory.",
+     "remediation":"Apply Cisco ISE patch; restrict admin portal to management network."},
 ]
 
 SEV_ORDER = {"Critical":0,"High":1,"Medium":2,"Low":3,"Info":4}
@@ -1801,6 +1870,35 @@ def deep_open_redirect_param(url: str, param: str) -> Optional[dict]:
     return None
 
 
+CRLF_ENCODINGS = ["%0d%0a", "%0D%0A", "\r\n", "%250d%250a", "%E5%98%8A%E5%98%8D", "%0d%0a%20"]
+
+
+def deep_crlf_param(url: str, param: str) -> Optional[dict]:
+    """CRLF / HTTP header injection — confirmed only when our injected header
+    actually appears in the RESPONSE headers (not merely reflected in the body)."""
+    marker = _rand_marker("crlf")
+    for enc in CRLF_ENCODINGS:
+        payload = f"1{enc}X-Crlf-Inj: {marker}"
+        probe = _raw_append(url, param, quote(payload, safe="%"))
+        try:
+            st, h, _ = http_get(probe, follow=False, timeout=8)
+        except Exception:
+            continue
+        hh = norm_headers(h)
+        # the injected header name/value showing up in the response headers = CRLF
+        if hh.get("x-crlf-inj", "").strip() == marker or any(
+                marker in f"{k}:{v}" for k, v in hh.items() if k.startswith("x-crlf")):
+            return {"severity": "Medium", "category": "crlf",
+                    "title": f"CRLF / HTTP header injection in '{param}'",
+                    "url": probe,
+                    "detail": f"Injected `{enc}X-Crlf-Inj: {marker}` via '{param}' and the header "
+                              "appeared in the RESPONSE. Can chain to Set-Cookie fixation, cache "
+                              "poisoning, or reflected XSS (add a body). Confirm the chain before reporting.",
+                    "command": f'curl -sik "{probe}"   # look for the injected X-Crlf-Inj header',
+                    "remediation": "Strip/encode CR (%0d) and LF (%0a) from any value placed into a response header or redirect Location."}
+    return None
+
+
 def deep_ssrf_param(url: str, param: str, oob: str, active: bool) -> Optional[dict]:
     """SSRF — OOB callback (active) else flag metadata-reachable param as a lead."""
     if active and oob:
@@ -1882,6 +1980,7 @@ def run_deep_injection(targets: list, oob: str = "", active: bool = False,
                 lambda: deep_lfi_param(url, param),
                 lambda: deep_nosqli_param(url, param, base_status),
                 lambda: deep_open_redirect_param(url, param),
+                lambda: deep_crlf_param(url, param),
                 lambda: deep_cmdi_param(url, param, oob, active),
                 lambda: deep_ssrf_param(url, param, oob, active),
             ):
