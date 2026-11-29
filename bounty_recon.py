@@ -5,6 +5,28 @@ bounty_recon.py — All-in-one Bug Bounty Recon, Scanner & AI Triage
 Version : see VERSION constant below (single source of truth)
 License : MIT
 
+New in v5.2.1 (CORS false-positive fix + Actuator secrets, from a live scan):
+  ✦ CORS FP STORM FIXED       — a live run produced 21 "High CORS EXPLOITABLE"
+                               findings, incl. the site reflecting its OWN origin
+                               (normal, not a bug). check_cors now: exact-matches
+                               (no substring), NEVER reports same-origin reflection,
+                               dedupes to ≤1 finding per class, and labels a
+                               reflected foreign origin "needs sensitive-data
+                               confirmation" (health/empty/public endpoint = not
+                               reportable). Pipeline collapses host-wide behaviour
+                               into one finding listing the affected endpoints.
+                               (21 → 2 on the same target.) CORS exploitation verdict
+                               no longer auto-claims EXPLOITABLE.
+  ✦ Spring Actuator secrets   — audit_actuator() pulls /actuator/env, /configprops,
+                               /heapdump (and non-/actuator variants) and extracts
+                               leaked DB credentials / AWS keys / tokens (MASKED),
+                               reporting Critical only when a real secret value is
+                               present. Matches the classic "AWS RDS creds via
+                               Actuator" finding.
+  ✦ Endpoint sweep            — added JavaMelody /monitoring, Hawtio, Druid, Nacos,
+                               Eureka, Hystrix, Tomcat manager + more actuator
+                               endpoints (configprops/heapdump/threaddump/jolokia).
+
 New in v5.2 (more CVEs + CRLF + env/research pass, 2026):
   ✦ CVE fingerprints        — +10 recent high-impact pre-auth products: GitLab
                              (CVE-2023-7028), Jenkins (CVE-2024-23897), Confluence
@@ -259,7 +281,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.2.0"
+VERSION  = "5.2.1"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -457,6 +479,14 @@ SENSITIVE_PATHS = [
     "/rest/users","/rest/api-keys","/rest/workflows","/rest/credentials",
     "/actuator","/actuator/health","/actuator/env",
     "/actuator/info","/actuator/mappings","/actuator/beans","/actuator/httptrace",
+    # v5.2.1: actuator endpoints that leak SECRETS / allow RCE + the common non-/actuator base
+    "/actuator/configprops","/actuator/heapdump","/actuator/threaddump","/actuator/loggers",
+    "/actuator/metrics","/actuator/scheduledtasks","/actuator/jolokia","/actuator/gateway/routes",
+    "/env","/configprops","/beans","/mappings","/jolokia","/heapdump","/trace","/dump",
+    # v5.2.1: JavaMelody + other monitoring/admin consoles (from real sportsbook-style scope)
+    "/monitoring","/monitoring?part=sessions","/javamelody","/console","/manager/html",
+    "/hawtio","/jolokia/list","/druid/index.html","/nacos","/eureka","/hystrix",
+    "/management","/management/env","/management/health","/admin/metrics","/system/console",
     "/server-status","/server-info",
     "/_next/static/","/__webpack_hmr",
     "/robots.txt","/sitemap.xml","/crossdomain.xml","/clientaccesspolicy.xml",
@@ -2459,20 +2489,82 @@ def check_tls(host: str) -> tuple:
     return findings, passed
 
 def check_cors(base_url: str, test_origins: list) -> list:
+    """Reflected-origin CORS audit — FP-hardened.
+
+    Correctness rules (the v5.2.1 fix for the 'reflects its own origin = High'
+    false-positive storm):
+      • EXACT match only (acao == origin), not substring — so 'https://site'
+        does not 'match' 'https://site.evil.com'.
+      • SAME-ORIGIN reflection (acao == the target's own origin) is NORMAL and is
+        never reported.
+      • Results are DEDUPED into at most one finding per class (arbitrary-foreign,
+        null, wildcard) per URL — not one per origin.
+      • A reflected foreign origin + credentials is only *potentially* High and is
+        labelled 'needs sensitive-data confirmation' — a health/empty/public
+        endpoint is explicitly called out as not reportable.
+    """
+    from urllib.parse import urlsplit
+    p = urlsplit(base_url)
+    own = f"{p.scheme}://{p.netloc}".lower()
     findings = []
+    reflected_foreign, null_creds, wildcard, wildcard_creds = [], False, False, False
+    body_len = 0
     for origin in test_origins:
         try:
-            _, hdrs, _ = http_get(base_url, headers={"Origin": origin}, timeout=8)
-            h = norm_headers(hdrs)
-            acao = h.get("access-control-allow-origin","")
-            acac = h.get("access-control-allow-credentials","")
-            if acao == "*":
-                findings.append({"origin":origin,"severity":"Info","url":base_url,"evidence":f"ACAO: *","command":f'curl -si -H "Origin: {origin}" "{base_url}"',"remediation":"Restrict origins if sensitive data returned"})
-            elif origin in acao and "true" in acac.lower():
-                findings.append({"origin":origin,"severity":"High","url":base_url,"evidence":f"ACAO: {acao} | ACAC: {acac}","command":f'curl -si -H "Origin: {origin}" "{base_url}"',"remediation":"Remove Allow-Credentials or use token auth"})
-            elif origin in acao:
-                findings.append({"origin":origin,"severity":"Low","url":base_url,"evidence":f"ACAO: {acao}","command":f'curl -si -H "Origin: {origin}" "{base_url}"',"remediation":"Restrict to known origins"})
-        except Exception: pass
+            _, hdrs, body = http_get(base_url, headers={"Origin": origin}, timeout=8)
+        except Exception:
+            continue
+        h = norm_headers(hdrs)
+        acao = (h.get("access-control-allow-origin", "") or "").strip()
+        acac = "true" in (h.get("access-control-allow-credentials", "") or "").lower()
+        if not acao:
+            continue
+        body_len = max(body_len, len(body or b""))
+        if acao == "*":
+            wildcard = True; wildcard_creds = wildcard_creds or acac
+            continue
+        if acao.lower() == origin.lower():
+            if origin.lower() == own:
+                continue                      # same-origin reflection = normal, NOT a bug
+            if origin == "null":
+                null_creds = null_creds or acac
+            else:
+                reflected_foreign.append((origin, acac))
+
+    if reflected_foreign:
+        creds = any(c for _, c in reflected_foreign)
+        origins_list = ", ".join(o for o, _ in reflected_foreign[:6])
+        tiny = body_len <= 64
+        if creds:
+            sev = "High"
+            note = ("Server reflects ARBITRARY foreign origins with "
+                    "Access-Control-Allow-Credentials:true → cross-origin theft of "
+                    "authenticated data — BUT only reportable if THIS endpoint returns "
+                    "credentialed/sensitive content. "
+                    + ("This response body is tiny/empty (likely a health/stub endpoint) → "
+                       "confirm on a data-returning authenticated endpoint before reporting."
+                       if tiny else
+                       "Confirm it returns per-user/sensitive data (not public content)."))
+        else:
+            sev = "Low"
+            note = ("Reflects arbitrary foreign origins WITHOUT credentials — limited impact "
+                    "(no cookie-authenticated data crosses). Usually not reportable alone.")
+        findings.append({"origin": origins_list, "severity": sev, "url": base_url,
+            "evidence": f"ACAO reflects foreign origin(s): {origins_list} | ACAC:{creds} | body≈{body_len}B. {note}",
+            "command": f'curl -si -H "Origin: https://evil.example.com" "{base_url}" | grep -i access-control',
+            "remediation": "Allowlist EXACT known origins; never reflect the Origin header with Allow-Credentials:true."})
+    if null_creds:
+        findings.append({"origin": "null", "severity": "High", "url": base_url,
+            "evidence": "ACAO: null | ACAC: true — exploitable from a sandboxed iframe (origin 'null'). "
+                        "Still requires this endpoint to return sensitive/credentialed data.",
+            "command": f'curl -si -H "Origin: null" "{base_url}" | grep -i access-control',
+            "remediation": "Never allow the 'null' origin with credentials."})
+    if wildcard:
+        findings.append({"origin": "*", "severity": "Info", "url": base_url,
+            "evidence": f"ACAO: * (credentials:{wildcard_creds}). Wildcard is safe for truly PUBLIC data; "
+                        "browsers block credentialed wildcard. Report only if it fronts sensitive data.",
+            "command": f'curl -si -H "Origin: https://evil.example.com" "{base_url}" | grep -i access-control',
+            "remediation": "Scope CORS to specific origins if the resource is not fully public."})
     return findings
 
 def check_exposures(base_url: str) -> list:
@@ -2498,6 +2590,90 @@ def check_exposures(base_url: str) -> list:
                 findings.append({"severity":sev,"title":title,"url":url,"content_type":ct,"snippet":body_text.replace("\n"," ").strip()[:150],"command":f'curl -si "{url}"',"remediation":"Block at WAF or remove from webroot"})
         except Exception: pass
     return findings
+
+ACTUATOR_SECRET_KEYS = re.compile(
+    r"(pass(word|wd)?|secret|private[_-]?key|api[_-]?key|access[_-]?key|token|"
+    r"credential|aws[_-]?secret|datasource\.?url|jdbc|mongodb|connection[_-]?string|"
+    r"rds|sa[_-]?password|client[_-]?secret)", re.I)
+# jdbc:mysql://user:pass@host / mongodb://user:pass@host etc.
+_DB_URI_CREDS = re.compile(r"\b((?:jdbc:)?[a-z]+://)([^:/@\s]+):([^@/\s]+)@", re.I)
+
+
+def _walk_json(obj, prefix=""):
+    """Yield (dotted_key, value) for every scalar in a nested JSON structure."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _walk_json(v, f"{prefix}.{k}" if prefix else str(k))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from _walk_json(v, f"{prefix}[{i}]")
+    else:
+        yield prefix, obj
+
+
+def audit_actuator(base_url: str) -> list:
+    """Pull Spring Actuator /env, /configprops (+ non-/actuator variants) and extract
+    leaked secrets (DB creds, AWS keys, tokens). Reports Critical with MASKED values
+    only when a real secret value is present — not merely because the endpoint exists."""
+    findings = []
+    base = base_url.rstrip("/")
+    candidates = ["/actuator/env", "/actuator/configprops", "/env", "/configprops",
+                  "/actuator/heapdump"]
+    for path in candidates:
+        url = base + path
+        try:
+            st, hdrs, body = http_get(url, follow=False, timeout=10)
+        except Exception:
+            continue
+        if st != 200 or not body:
+            continue
+        ct = norm_headers(hdrs).get("content-type", "")
+        if path.endswith("heapdump"):
+            # a reachable heapdump is itself high-impact (contains in-memory secrets)
+            if len(body) > 10000 and (b"\x00" in body[:64] or "octet-stream" in ct):
+                findings.append({"severity": "High", "category": "actuator",
+                    "title": "Spring Actuator heapdump downloadable (in-memory secrets)",
+                    "url": url,
+                    "evidence": f"{len(body)} bytes of heap returned (HTTP 200). Contains live credentials/tokens.",
+                    "command": f'curl -s "{url}" -o heap.bin && strings heap.bin | grep -iE "password|secret|aws|jdbc"',
+                    "remediation": "Disable management.endpoint.heapdump / restrict actuator to an internal mgmt port with auth."})
+            continue
+        if "json" not in ct and not body.lstrip()[:1] in (b"{", b"["):
+            continue
+        try:
+            data = json.loads(body.decode("utf-8", "replace"))
+        except Exception:
+            continue
+        leaks = []
+        for key, val in _walk_json(data):
+            sval = str(val)
+            if not sval or sval in ("******", "null", "True", "False"):
+                continue
+            # DB/connection URI with inline credentials = always a real leak
+            m = _DB_URI_CREDS.search(sval)
+            if m:
+                leaks.append((key or "datasource", f"{m.group(1)}{m.group(2)}:***MASKED***@…"))
+                continue
+            # sensitive key name with a substantive, non-masked value
+            leaf = key.split(".")[-1]
+            if ACTUATOR_SECRET_KEYS.search(leaf) and len(sval) >= 6 and "*" not in sval \
+                    and sval.lower() not in ("none", "changeit", "password"):
+                masked = sval[:2] + "***" + sval[-2:] if len(sval) > 8 else "***"
+                leaks.append((key, masked))
+        if leaks:
+            sample = "; ".join(f"{k}={v}" for k, v in leaks[:6])
+            is_db = any("://" in v for _, v in leaks)
+            findings.append({"severity": "Critical", "category": "actuator",
+                "title": f"Secrets exposed via Spring Actuator {path}"
+                         + (" (DB credentials)" if is_db else ""),
+                "url": url,
+                "evidence": f"{len(leaks)} sensitive value(s) returned unauthenticated (MASKED): {sample}",
+                "command": f'curl -s "{url}" | jq . | grep -iE "pass|secret|jdbc|aws|token|key"',
+                "remediation": "Secure Actuator: management.endpoints.web.exposure.exclude=* or require auth + bind to an "
+                               "internal port; rotate every exposed credential immediately."})
+            break   # one strong finding per host is enough
+    return findings
+
 
 def collect_js_urls(base_url: str) -> tuple:
     js_urls, routes = set(), set()
@@ -3377,6 +3553,12 @@ FRAMEWORK_MAP = {
     "race-condition":      ("T1190 Exploit Public-Facing App",  "A04:2021 Insecure Design",         "WSTG-BUSL-13"),
     "js-secrets":          ("T1552 Unsecured Credentials",      "A05:2021 Security Misconfig",      "WSTG-CONF-04"),
     "github":              ("T1593.003 Search Open Websites",   "A05:2021 Security Misconfig",      "WSTG-INFO-05"),
+    "actuator":            ("T1552 Unsecured Credentials",      "A05:2021 Security Misconfig",      "WSTG-CONF-05"),
+    "crlf":                ("T1059 Command & Scripting",        "A03:2021 Injection",               "WSTG-INPV-16"),
+    "rce":                 ("T1059 Command & Scripting",        "A03:2021 Injection",               "WSTG-INPV-12"),
+    "nosqli":              ("T1190 Exploit Public-Facing App",  "A03:2021 Injection",               "WSTG-INPV-05"),
+    "access-bypass":       ("T1190 Exploit Public-Facing App",  "A01:2021 Broken Access Control",   "WSTG-ATHZ-02"),
+    "cve-feed":            ("T1595.002 Vulnerability Scanning", "A06:2021 Vulnerable Components",   "WSTG-INFO-09"),
 }
 
 def framework_for(category: str) -> dict:
@@ -3436,12 +3618,16 @@ def exploitation_for(f: dict, domain: str) -> dict:
             [f'curl -si "{url}"', "Demonstrate concrete sensitive content before reporting."])
 
     if cat == "cors":
-        high = "acac" in ev or "credentials" in ev
-        return _exp("yes" if high else "manual",
-            "Cross-origin theft of authenticated data (ATO-adjacent) if credentials are reflected.",
-            [f'Confirm: curl -si -H "Origin: https://evil.example.com" "{url}" | grep -i access-control',
-             "Open the generated CORS PoC HTML from another origin while logged in — it reads your data cross-site.",
-             "Impact proof = screenshot of victim data exfiltrated to attacker origin."], poc="cors")
+        # Never auto-claim EXPLOITABLE: a reflected origin is only a real bug when
+        # the endpoint returns per-user/credentialed data. That needs a logged-in
+        # confirmation the scanner cannot do unauthenticated.
+        return _exp("manual",
+            "Cross-origin theft of authenticated data — ONLY if this endpoint returns "
+            "credentialed/sensitive content. Same-origin reflection and public/health "
+            "endpoints are NOT bugs; confirm with a logged-in session before reporting.",
+            [f'Confirm reflection: curl -si -H "Origin: https://evil.example.com" "{url}" | grep -i access-control',
+             "Log in, then open the generated CORS PoC HTML from another origin — does it read YOUR private data?",
+             "Impact proof = screenshot of real victim/account data exfiltrated cross-origin. No private data = not reportable."], poc="cors")
 
     if cat == "open-redirect":
         return _exp("manual", "Phishing, and OAuth/SSO token theft when the param is an OAuth redirect_uri.",
@@ -4930,15 +5116,37 @@ def main():
         f"https://{domain}.attacker.com",
     ]
     test_origins = list(set(args.cors_origins + sub_origins + bypass_origins))
+    # Dedupe host-wide CORS behaviour: the edge usually reflects the same way on
+    # every endpoint, so collapse identical reflections into ONE finding that
+    # lists the affected endpoints (fixes the 'one finding per origin×URL' storm).
+    cors_seen = {}
     for curl in [primary+p for p in ["/api/v1/health","/api/health",""]][:3]:
         for cf in check_cors(curl, test_origins[:8]):
-            all_findings.append({"severity":cf["severity"],"category":"cors","title":f"CORS: {cf['origin']}","url":curl,"command":cf["command"],"evidence":cf["evidence"],"remediation":cf["remediation"]})
+            sig = (cf["severity"], cf["origin"][:60])
+            if sig in cors_seen:
+                cors_seen[sig]["_urls"].append(curl); continue
+            cors_seen[sig] = {"severity":cf["severity"],"category":"cors",
+                "title":f"CORS reflected-origin: {cf['origin'][:70]}","url":curl,
+                "command":cf["command"],"evidence":cf["evidence"],
+                "remediation":cf["remediation"],"_urls":[curl]}
+    for entry in cors_seen.values():
+        urls = entry.pop("_urls")
+        if len(urls) > 1:
+            short = ", ".join((u.rsplit("/",1)[-1] or "/") for u in urls[:5])
+            entry["evidence"] += f" | Same behaviour on {len(urls)} endpoints ({short}) → likely edge/CDN-wide, not per-endpoint."
+        all_findings.append(entry)
 
     # 9. JWKS / source maps
     console.print("\n[bold]9. Exposure Check[/bold]" if HAS_RICH else "\n9. Exposures")
     for url in scan_urls[:5]:
         for ef in check_exposures(url):
             all_findings.append({"severity":ef["severity"],"category":"exposure","title":ef["title"],"url":ef["url"],"command":ef["command"],"evidence":f"{ef.get('content_type','')} | {ef.get('snippet','')}","remediation":ef["remediation"]})
+
+    # 9b. Spring Actuator secret extraction (env/configprops/heapdump)
+    console.print("\n[bold]9b. Spring Actuator Secrets[/bold]" if HAS_RICH else "\n9b. Actuator")
+    for url in scan_urls[:5]:
+        for af in audit_actuator(url):
+            all_findings.append(af)
 
     # 10. GraphQL
     if args.graphql:

@@ -238,3 +238,82 @@ def test_crlf_encodings_and_function_exist():
     assert hasattr(bb, "deep_crlf_param")
     assert "%0d%0a" in bb.CRLF_ENCODINGS and "%250d%250a" in bb.CRLF_ENCODINGS
     assert "%E5%98%8A%E5%98%8D" in bb.CRLF_ENCODINGS   # unicode-CRLF normalisation trick
+
+
+# ── v5.2.1: CORS false-positive fix + actuator secret extraction ────────────
+def _patch_http(monkeypatch, responder):
+    """responder(url, headers, method) -> (status, headers_dict, body_bytes)."""
+    def fake(url, headers=None, follow=True, timeout=None, method="GET", body=None):
+        return responder(url, headers or {}, method)
+    monkeypatch.setattr(b, "http_get", fake)
+
+
+def test_cors_same_origin_reflection_is_not_a_finding(monkeypatch):
+    # server reflects whatever Origin it is given (incl. its own) with creds:true
+    def responder(url, headers, method):
+        origin = headers.get("Origin", "")
+        return 200, {"access-control-allow-origin": origin,
+                     "access-control-allow-credentials": "true"}, b"x" * 500
+    _patch_http(monkeypatch, responder)
+    own = "https://site.example.com"
+    out = b.check_cors(own, [own])              # only its own origin offered
+    assert out == [], "same-origin reflection must not be reported"
+
+
+def test_cors_reflect_arbitrary_origin_is_high_and_deduped(monkeypatch):
+    def responder(url, headers, method):
+        origin = headers.get("Origin", "")
+        return 200, {"access-control-allow-origin": origin,
+                     "access-control-allow-credentials": "true"}, b"x" * 500
+    _patch_http(monkeypatch, responder)
+    own = "https://site.example.com"
+    origins = [own, "https://evil.example.com", "https://a.evil.com", "null"]
+    out = b.check_cors(own, origins)
+    # one arbitrary-foreign finding + one null finding — NOT one per origin, and not self
+    cats = sorted(f["origin"] for f in out)
+    assert any("evil.example.com" in f["origin"] for f in out)
+    assert any(f["origin"] == "null" for f in out)
+    assert all(own not in f["origin"] for f in out)
+    assert len(out) <= 3
+
+
+def test_cors_exact_match_not_substring(monkeypatch):
+    # server only ever echoes the SAME fixed own-origin, regardless of Origin sent
+    def responder(url, headers, method):
+        return 200, {"access-control-allow-origin": "https://site.example.com",
+                     "access-control-allow-credentials": "true"}, b"x" * 500
+    _patch_http(monkeypatch, responder)
+    own = "https://site.example.com"
+    # a foreign origin whose string contains the site is offered; must NOT match
+    out = b.check_cors(own, ["https://site.example.com.evil.com"])
+    assert out == []
+
+
+def test_actuator_extracts_db_credentials(monkeypatch):
+    env_json = (b'{"propertySources":[{"name":"app","properties":{'
+                b'"spring.datasource.url":{"value":"jdbc:mysql://admin:S3cretP@db.internal:3306/app"},'
+                b'"server.port":{"value":"8080"}}}]}')
+    def responder(url, headers, method):
+        if url.endswith("/actuator/env"):
+            return 200, {"content-type": "application/json"}, env_json
+        return 404, {}, b""
+    _patch_http(monkeypatch, responder)
+    out = b.audit_actuator("https://site.example.com")
+    assert out and out[0]["severity"] == "Critical"
+    assert "DB credentials" in out[0]["title"]
+    assert "MASKED" in out[0]["evidence"] and "S3cretP" not in out[0]["evidence"]  # masked, not leaked
+
+
+def test_actuator_silent_when_no_secrets(monkeypatch):
+    def responder(url, headers, method):
+        if url.endswith("/actuator/env"):
+            return 200, {"content-type": "application/json"}, b'{"propertySources":[{"properties":{"server.port":{"value":"8080"}}}]}'
+        return 404, {}, b""
+    _patch_http(monkeypatch, responder)
+    assert b.audit_actuator("https://site.example.com") == []
+
+
+def test_javamelody_and_actuator_paths_in_sweep():
+    assert "/monitoring" in b.SENSITIVE_PATHS
+    assert "/actuator/configprops" in b.SENSITIVE_PATHS
+    assert "/actuator/heapdump" in b.SENSITIVE_PATHS
