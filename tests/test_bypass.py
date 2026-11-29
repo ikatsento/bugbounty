@@ -317,3 +317,49 @@ def test_javamelody_and_actuator_paths_in_sweep():
     assert "/monitoring" in b.SENSITIVE_PATHS
     assert "/actuator/configprops" in b.SENSITIVE_PATHS
     assert "/actuator/heapdump" in b.SENSITIVE_PATHS
+
+
+# ── v5.3: content discovery + body secret extraction + coverage ─────────────
+def test_body_secret_extraction_masks(monkeypatch):
+    # Build secret-looking tokens at runtime so the literals never sit in the repo
+    # (otherwise GitHub push-protection blocks the commit).
+    aws = "AKIA" + "IOSFODNN7EXAMPLE"
+    stripe = "sk_" + "live_" + "abcdefghijklmnopqrstuvwx1234"
+    body = (f"AWS_ACCESS_KEY_ID={aws}\nSTRIPE={stripe}\n").encode()
+    f = b.scan_body_secrets("https://t/.env", body)
+    titles = [x["title"] for x in f]
+    assert any("AWS Access Key" in t for t in titles)
+    assert any("Stripe Key" in t for t in titles)
+    assert all(x["severity"] == "High" and x["category"] == "exposed-credential" for x in f)
+    assert all(aws not in x["evidence"] for x in f)   # masked, not leaked
+
+
+def test_content_candidates_cover_hidden_sensitive_paths():
+    c = b._content_candidates()
+    for p in ("/.env", "/.git/config", "/backup.zip", "/admin/", "/wp-config.php", "/.aws/"):
+        assert p in c, f"{p} missing from content candidates"
+    assert len(c) == len(set(c))                     # deduped
+    assert len(c) > 150                              # substantial wordlist
+
+
+def test_discover_content_skips_404_baseline_and_finds_env(monkeypatch):
+    def responder(url, headers=None, follow=True, timeout=None, method="GET", body=None):
+        if url.rstrip("/").endswith("zz"):
+            return 404, {}, b"generic not found " * 40          # catch-all baseline
+        if url.endswith("/.env"):
+            tok = "sk_" + "live_" + "ABCDEFGHIJKLMNOPQRSTUVWX12"
+            return 200, {"content-type": "text/plain"}, (f"API_KEY={tok}\n").encode()
+        return 404, {}, b"generic not found " * 40
+    monkeypatch.setattr(b, "http_get", responder)
+    res = b.discover_content("https://t")
+    assert any(".env" in h[0] for h in res["hits"])
+    assert any("Hidden file" in f["title"] for f in res["findings"])
+    assert any("Exposed credential" in f["title"] for f in res["findings"])
+
+
+def test_discover_content_all_404_yields_nothing(monkeypatch):
+    def responder(url, headers=None, follow=True, timeout=None, method="GET", body=None):
+        return 404, {}, b"not found"
+    monkeypatch.setattr(b, "http_get", responder)
+    res = b.discover_content("https://t")
+    assert res["hits"] == [] and res["findings"] == []

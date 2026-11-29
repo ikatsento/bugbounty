@@ -159,7 +159,9 @@ Individual `--<module>` flags still work and can be combined with any profile.
 | `--xss` | reflected-XSS surface: canary + metachar reflection matrix, context-classified (HTTP-only lead) |
 | `--manual` | write a per-target `*_MANUAL.md` by-hand playbook: recon→content→triage pipeline, 403→302 bypass matrix, per-class one-liners (curl/ffuf/sqlmap/dalfox/nuclei/wscat), red-team chaining matrix, OOB gate |
 | `--tools` | audit 20 offensive CLIs (subfinder/httpx/katana/gau/gf/ffuf/dalfox/sqlmap/ghauri/nuclei/dnsx/naabu/arjun/interactsh/…) + target-wired install hints & one-liners |
-| `--redteam` | bundle: `--full` + `--manual` + `--deep` + all bypass modules + TLS downgrade |
+| `--redteam` | bundle: `--full` + `--manual` + `--deep` + `--content` + `--all-hosts` + all bypass modules |
+| `--content` | brute-force hidden folders/files per host (~250-path list) + scan readable files for secrets (exposed-credential = High) |
+| `--max-hosts N` / `--all-hosts` | run the per-host modules against N live subdomains (default 25) / every live subdomain |
 | `--deep` | **deep active injection across ALL discovered params**: SQLi (error/boolean/time), command-injection, NoSQLi, LFI, open-redirect, SSRF, XSS, SSTI. Time/cmdi/OOB probes require `--active` |
 | `--oob HOST` | OOB callback host (interactsh/Collaborator) for blind SSRF/command-injection (defaults to `--ssrf-callback`) |
 | `--cve-feed` | query the **live NVD CVE feed** for each detected technology (fresh CVE leads) |
