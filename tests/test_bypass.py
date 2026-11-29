@@ -218,3 +218,23 @@ def test_fetch_cves_stopwords_short_circuit():
 def test_webdav_methods_added():
     for m in ("PROPFIND", "MOVE", "COPY", "MKCOL", "LOCK"):
         assert m in b.METHOD_BYPASS
+
+
+# ── v5.2: expanded CVE set + CRLF detector ──────────────────────────────────
+def test_cve_checks_expanded_with_recent_products():
+    import bounty_recon as bb
+    cves = {c["cve"] for c in bb.CVE_CHECKS}
+    for recent in ("CVE-2023-7028", "CVE-2024-23897", "CVE-2023-22515",
+                   "CVE-2024-21887", "CVE-2023-27350", "CVE-2025-23006"):
+        assert recent in cves, f"{recent} missing from CVE_CHECKS"
+    # every entry keeps the required schema
+    for c in bb.CVE_CHECKS:
+        assert {"cve", "product", "severity", "paths", "match", "detail", "remediation"} <= set(c)
+        assert isinstance(c["paths"], list) and isinstance(c["match"], list)
+
+
+def test_crlf_encodings_and_function_exist():
+    import bounty_recon as bb
+    assert hasattr(bb, "deep_crlf_param")
+    assert "%0d%0a" in bb.CRLF_ENCODINGS and "%250d%250a" in bb.CRLF_ENCODINGS
+    assert "%E5%98%8A%E5%98%8D" in bb.CRLF_ENCODINGS   # unicode-CRLF normalisation trick

@@ -1,5 +1,23 @@
 # Changelog
 
+## 5.2.0 — more CVEs + CRLF + environment/research pass (2026)
+
+Added
+- **+10 recent high-impact pre-auth CVE fingerprints** (CVE_CHECKS 11 → 21):
+  GitLab CVE-2023-7028, Jenkins CVE-2024-23897, Confluence CVE-2023-22515/22518,
+  Ivanti Connect Secure CVE-2023-46805/CVE-2024-21887/CVE-2025-22457, Fortinet
+  FortiOS SSL-VPN CVE-2024-55591, PaperCut CVE-2023-27350, Adobe ColdFusion
+  CVE-2023-26360, SonicWall SMA1000 CVE-2025-23006, Grafana CVE-2021-43798, Cisco
+  ISE CVE-2025-20337. Each detects the **product**; confirm the version before
+  claiming the CVE (same honest-fingerprint model as the existing entries).
+- **CRLF / HTTP header injection** deep check (`deep_crlf_param`) — 6 encodings
+  (incl. unicode `%E5%98%8A%E5%98%8D` and double-encoded `%250d%250a`), confirmed
+  only when the injected header appears in the **response** headers.
+- Tests: +2 (CVE schema/coverage, CRLF encodings). 60 pass.
+
+Grounded in a fresh 2024-2026 source pass (perimeter-CVE briefings, HackTricks
+CRLF, OWASP WSTG) — see README "Sources & credits".
+
 ## 5.1.0 — deep active injection + fresh-CVE grabbing (2026)
 
 Root-caused why real scans "gave nothing": the v4.x detectors only probed the
