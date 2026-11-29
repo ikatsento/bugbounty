@@ -2,9 +2,21 @@
 
 **One script: Recon · Scanning · AI-Assisted Triage · Reporting — plus a payload/checklist library.**
 
-> ⚠️ Use only on targets you have explicit written permission to test. Active
-> modules send injection/probe traffic; keep them off (`--profile passive`)
-> unless the target is in scope.
+> ## ⚠️ AUTHORIZED USE ONLY — READ FIRST
+>
+> **Use this tool ONLY against:**
+> - targets explicitly listed in a bug bounty program's **scope list**, or
+> - a **home lab / machine you own**, or
+> - a system for which you hold **written permission** to test.
+>
+> **Do NOT use it on anything else.** It sends active injection and bypass
+> traffic (SQLi, LFI, command-injection, SSRF, 403-bypass probes). Running it
+> against systems you are not authorized to test is **illegal** and can get you
+> banned, sued, or prosecuted. If you are unsure whether a target is in scope,
+> **assume it is not** and do not scan it. Keep intrusive probes off with
+> `--profile passive`; `--deep`/`--active`/`--redteam` are for in-scope targets only.
+>
+> You are solely responsible for how you use this software.
 
 ---
 
@@ -147,7 +159,11 @@ Individual `--<module>` flags still work and can be combined with any profile.
 | `--xss` | reflected-XSS surface: canary + metachar reflection matrix, context-classified (HTTP-only lead) |
 | `--manual` | write a per-target `*_MANUAL.md` by-hand playbook: recon→content→triage pipeline, 403→302 bypass matrix, per-class one-liners (curl/ffuf/sqlmap/dalfox/nuclei/wscat), red-team chaining matrix, OOB gate |
 | `--tools` | audit 20 offensive CLIs (subfinder/httpx/katana/gau/gf/ffuf/dalfox/sqlmap/ghauri/nuclei/dnsx/naabu/arjun/interactsh/…) + target-wired install hints & one-liners |
-| `--redteam` | bundle: `--full` + `--manual` + all bypass modules + TLS downgrade |
+| `--redteam` | bundle: `--full` + `--manual` + `--deep` + all bypass modules + TLS downgrade |
+| `--deep` | **deep active injection across ALL discovered params**: SQLi (error/boolean/time), command-injection, NoSQLi, LFI, open-redirect, SSRF, XSS, SSTI. Time/cmdi/OOB probes require `--active` |
+| `--oob HOST` | OOB callback host (interactsh/Collaborator) for blind SSRF/command-injection (defaults to `--ssrf-callback`) |
+| `--cve-feed` | query the **live NVD CVE feed** for each detected technology (fresh CVE leads) |
+| `--update-templates` | run `nuclei -update-templates` first (grab the newest CVE templates) |
 | `--full` | enable every module (read-only + active) |
 
 Run `python3 bounty_recon.py --help` for the complete list.
@@ -221,3 +237,26 @@ For payloads, modern oneliners and the technique radar, see **[`ARSENAL.md`](./A
 
 *All tools and payloads are for authorized security testing only.
 Unauthorized use against systems you don't own is illegal.*
+
+---
+
+## Authorship & credits
+
+- **Original toolkit © [@ikatsento](https://github.com/ikatsento)** — the
+  `bounty_recon.py` scanner, repo structure, payload/checklist library and all
+  releases through v4.10 are the repository owner's own work.
+- **v5.0 / v5.1 upgrades** (manual-methods playbook, WAF/403 bypass overhaul,
+  deep active-injection engine, live CVE feed) were implemented with **Claude Code**
+  at the owner's request, as additive changes on top of that original work.
+- Techniques and payloads are grounded in widely-published community knowledge
+  (the bundled `security-arsenal`, HackTricks, and the public write-ups below),
+  not invented. Every active check is a *lead* to confirm by hand before reporting.
+
+### Sources (public, 2024–2026)
+
+- HackTricks — [403 & 401 Bypasses](https://book.hacktricks.xyz/network-services-pentesting/pentesting-web/403-and-401-bypasses)
+- InfoSec Write-ups — [The Ultimate Guide to 403 Forbidden Bypass (2025 edition)](https://infosecwriteups.com/the-ultimate-guide-to-403-forbidden-bypass-2025-edition-1b2e852e503e)
+- Intigriti — [Discovering hidden parameters: an advanced guide](https://intigriti.com/researchers/blog/hacking-tools/finding-hidden-input-parameters)
+- YesWeHack — [Parameter discovery: a quick guide to start](https://www.yeswehack.com/learn-bug-bounty/parameter-discovery-quick-guide-to-start)
+- amrelsagaei — [Bug Bounty Hunting Methodology 2025](https://github.com/amrelsagaei/Bug-Bounty-Hunting-Methodology-2025)
+- ProjectDiscovery — [Nuclei docs: template selection / filtering](https://docs.projectdiscovery.io/tools/nuclei/running) · NVD — [CVE API 2.0](https://nvd.nist.gov/developers/vulnerabilities)

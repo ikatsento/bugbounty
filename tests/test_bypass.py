@@ -144,3 +144,77 @@ def test_no_login_machinery_remains():
                     "parse_header_args"):
         assert not hasattr(b, removed), f"{removed} should have been removed (no-login tool)"
     assert "extra_headers" not in b.HTTP_CFG
+
+
+# ── v5.1: deep injection engine — pure decision logic ───────────────────────
+def test_sqli_error_signature():
+    assert b._sqli_error_signature(
+        "You have an error in your SQL syntax; check the manual") == "MySQL"
+    assert b._sqli_error_signature("ORA-00933: command not properly ended") == "Oracle"
+    assert b._sqli_error_signature("PG_QUERY(): syntax error at or near") in ("PostgreSQL",)
+    assert b._sqli_error_signature("a perfectly normal page") is None
+
+
+def test_lfi_confirmed():
+    import base64
+    assert b._lfi_confirmed("root:x:0:0:root:/root:/bin/bash") is True
+    assert b._lfi_confirmed("[fonts]\n[extensions]\n[mci extensions]") is True
+    php = base64.b64encode(b"<?php system($_GET['c']); ?>" * 4).decode()
+    assert b._lfi_confirmed("data=" + php) is True
+    assert b._lfi_confirmed("<html>ordinary</html>") is False
+
+
+def test_welch_t_separates_timing():
+    slow = [5.1, 5.0, 5.2, 4.9]
+    fast = [0.10, 0.12, 0.09, 0.11]
+    assert b.welch_t(fast, slow) > 3            # probe clearly slower than baseline
+    assert abs(b.welch_t([1, 1, 1, 1], [1, 1, 1, 1])) < 1e-6
+    assert b.welch_t([1], [2]) == 0.0           # too few samples → no signal
+
+
+def test_set_and_raw_param_builders():
+    out = b._set_param("https://t/x?a=1", "b", "2")
+    assert "a=1" in out and "b=2" in out
+    assert b._raw_append("https://t/x", "p[$ne]", "") == "https://t/x?p[$ne]="
+    assert b._raw_append("https://t/x?z=1", "p[$gt]", "") == "https://t/x?z=1&p[$gt]="
+
+
+def test_cvss_severity_parsing():
+    assert b._cvss_severity(
+        {"cvssMetricV31": [{"cvssData": {"baseScore": 9.8}, "baseSeverity": "CRITICAL"}]}
+    ) == (9.8, "Critical")
+    score, sev = b._cvss_severity({"cvssMetricV30": [{"cvssData": {"baseScore": 5.0}}]})
+    assert sev == "Medium" and score == 5.0
+    assert b._cvss_severity({}) == (0.0, "Info")
+
+
+def test_active_param_targets_synthesises_and_includes_base_query():
+    r = b.ScanResult(target="t.com")
+    r.parameters = ["id", "file", "q"]
+    r.endpoints = ["https://t.com/search?cat=1"]
+    tg = b.active_param_targets(r, ["https://t.com"], "https://t.com/?page=2")
+    assert any("page=2" in u for u in tg)       # base_url query picked up (the v5.1 fix)
+    assert any("cat=1" in u for u in tg)         # discovered endpoint
+    assert any("id=1" in u for u in tg)          # synthesised from mined names
+
+
+def test_run_deep_injection_skips_paramless_without_network():
+    # a URL with no params must not trigger any request / finding
+    assert b.run_deep_injection(["https://t.com/plain"], active=False) == []
+
+
+def test_cmdi_and_time_probes_gated_to_active():
+    # command injection must never fire when active is False (no --active)
+    assert b.deep_cmdi_param("https://t.com/x?p=1", "p", oob="", active=False) is None
+
+
+def test_fetch_cves_stopwords_short_circuit():
+    # generic / short tokens never hit the network
+    assert b.fetch_cves_for_tech("html") == []
+    assert b.fetch_cves_for_tech("js") == []
+    assert b.fetch_cves_for_tech("") == []
+
+
+def test_webdav_methods_added():
+    for m in ("PROPFIND", "MOVE", "COPY", "MKCOL", "LOCK"):
+        assert m in b.METHOD_BYPASS
