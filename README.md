@@ -260,3 +260,5 @@ Unauthorized use against systems you don't own is illegal.*
 - YesWeHack — [Parameter discovery: a quick guide to start](https://www.yeswehack.com/learn-bug-bounty/parameter-discovery-quick-guide-to-start)
 - amrelsagaei — [Bug Bounty Hunting Methodology 2025](https://github.com/amrelsagaei/Bug-Bounty-Hunting-Methodology-2025)
 - ProjectDiscovery — [Nuclei docs: template selection / filtering](https://docs.projectdiscovery.io/tools/nuclei/running) · NVD — [CVE API 2.0](https://nvd.nist.gov/developers/vulnerabilities)
+- HackTricks — [CRLF (%0D%0A) Injection](https://book.hacktricks.xyz/pentesting-web/crlf-0d-0a) · OWASP WSTG — [Testing for HTTP Response Splitting](https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/07-Input_Validation_Testing/15-Testing_for_HTTP_Response_Splitting)
+- Perimeter pre-auth CVE briefings (2024–2026): Horizon3, VulnCheck, Greenbone, SOCRadar — used to seed the recent CVE fingerprints (GitLab/Jenkins/Confluence/Ivanti/Fortinet/PaperCut/ColdFusion/SonicWall/Grafana/Cisco ISE). Always confirm the exact version against the vendor advisory / CISA KEV.
