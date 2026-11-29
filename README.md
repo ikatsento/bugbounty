@@ -143,8 +143,11 @@ Individual `--<module>` flags still work and can be combined with any profile.
 | `--ai-analyze` | AI deep-analysis of the WHOLE scan: coverage gaps the scanner missed, deeper manual leads, chains, final analyst report |
 | `--ai-provider auto\|ollama\|groq\|anthropic` / `--ai-model` / `--ai-min-sev` | AI backend + scope |
 | `--html` / `--json` / `--sarif` | extra report formats (Markdown always written; SARIF 2.1.0 for CI) |
-| `--access-bypass` / `--tls-downgrade` | unauthenticated: 401/403 path-norm + header-spoof bypass; https→http downgrade detection |
+| `--access-bypass` / `--tls-downgrade` | unauthenticated: 401/403 bypass — path-norm (~37 variants) + header spoof/combos + **HTTP method tampering**, **status-change aware** (flags the `403→302/405/500` tell, not just 200); https→http downgrade |
 | `--xss` | reflected-XSS surface: canary + metachar reflection matrix, context-classified (HTTP-only lead) |
+| `--manual` | write a per-target `*_MANUAL.md` by-hand playbook: recon→content→triage pipeline, 403→302 bypass matrix, per-class one-liners (curl/ffuf/sqlmap/dalfox/nuclei/wscat), red-team chaining matrix, OOB gate |
+| `--tools` | audit 20 offensive CLIs (subfinder/httpx/katana/gau/gf/ffuf/dalfox/sqlmap/ghauri/nuclei/dnsx/naabu/arjun/interactsh/…) + target-wired install hints & one-liners |
+| `--redteam` | bundle: `--full` + `--manual` + all bypass modules + TLS downgrade |
 | `--full` | enable every module (read-only + active) |
 
 Run `python3 bounty_recon.py --help` for the complete list.

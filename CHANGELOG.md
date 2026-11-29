@@ -1,5 +1,41 @@
 # Changelog
 
+## 5.0.0 — manual-methods + WAF/403 bypass overhaul (2026)
+
+The tool was automation-only and missed bypasses that a Burp user finds by hand.
+v5.0 closes both gaps.
+
+Added
+- **403/401 bypass engine, status-change aware.** `detect_access_control_bypass`
+  no longer requires a 200 to flag a bypass. A denied `403/401` baseline that
+  turns into `302/301/307/308/405/500/…` on a mutated request is now reported
+  (Medium, "needs manual proof") — the classic **403→302** tell that a different,
+  less-protected code path was reached. A genuine 200-with-content bypass stays
+  High. Both re-confirm on a second request to suppress edge noise.
+- **HTTP method tampering** (GET→POST/PUT/PATCH/DELETE/OPTIONS/TRACE/CONNECT/`FOO`),
+  **~37 path-normalisation variants** (was 10), **trusted-proxy header combos**
+  (`True-Client-IP`, `CF-Connecting-IP`, `Forwarded`, X-Original-URL pairs).
+- Every candidate emits copy-paste **curl + ffuf one-liners**.
+- **`--manual` / `*_MANUAL.md` playbook** — per-target by-hand checklist: recon→
+  content→triage pipeline, the 403→302 bypass matrix, per-class recipes (IDOR,
+  SSRF, XSS, SQLi/NoSQLi, SSTI, XXE, upload, open-redirect, CORS, JWT, GraphQL,
+  MFA/rate-limit) with one-liners (curl/ffuf/sqlmap/dalfox/nuclei/wscat), a
+  red-team chaining matrix, the OOB gate, and the "never submit alone" list.
+- **`--tools`** — audits 20 offensive CLIs (subfinder, httpx, katana, gau, gf,
+  ffuf, dalfox, sqlmap, ghauri, nuclei, dnsx, naabu, arjun, interactsh, …),
+  prints install hints + target-wired one-liners for the missing ones.
+- **`--redteam`** — bundle: `--full` + `--manual` + all bypass modules + TLS
+  downgrade, red-team framed.
+- `fingerprint_waf`: 12 more vendors (Azure Front Door, Fastly, GCP Armor,
+  Wallarm, Reblaze, DDoS-Guard, Radware, …) and evaluation-ordered bypass tips
+  (encoding → parser-quirk → protocol → vendor rule).
+
+Tests
+- +7 in `tests/test_bypass.py` (status-change logic, expanded matrices, curl
+  builder, tool audit shape, playbook rendering, chaining matrix). 48 pass.
+- Pinned contracts unchanged: `path_bypass_variants` invariants, single-header
+  `HEADER_BYPASS_SETS`, and `_candidate_bypass` 200-only semantics all preserved.
+
 ## 4.10.0 — false-positive fixes found on a live target (2026)
 
 Running v4.8 `--full` against a live Cloudflare/Next.js host (that 308-redirects
