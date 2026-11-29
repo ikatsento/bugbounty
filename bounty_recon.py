@@ -5,6 +5,25 @@ bounty_recon.py — All-in-one Bug Bounty Recon, Scanner & AI Triage
 Version : see VERSION constant below (single source of truth)
 License : MIT
 
+New in v5.3 (DEEP COVERAGE: every subdomain, every folder, exposed creds=P1):
+  ✦ EVERY live subdomain      — the per-host modules (endpoint sweep, headers,
+                               exposures, Actuator, CVE fingerprints, access-control
+                               bypass, JS secrets) no longer stop at the first 3-5
+                               hosts. They now iterate ALL live hosts up to
+                               --max-hosts (default 25); --all-hosts removes the cap.
+                               --redteam/--full turn on --all-hosts automatically.
+  ✦ EVERY folder / hidden file — new content-discovery engine (--content):
+                               ~250-path high-signal wordlist (dirs, config/env/
+                               backup files, .git/.svn/.aws, actuator, dumps) brute-
+                               forced PER HOST, 404-baseline aware. Discovered 401/403
+                               paths are piped into the 403-bypass engine; readable
+                               files are scanned for secrets.
+  ✦ EXPOSED CREDENTIAL = P1    — scan_body_secrets() runs the full secret-regex set
+                               over ANY discovered file body (.env/config/backup/JS),
+                               reporting masked High 'exposed-credential' findings +
+                               the Spring-Actuator extractor (v5.2.1). A readable
+                               .env/credentials file now surfaces as a credential leak.
+
 New in v5.2.1 (CORS false-positive fix + Actuator secrets, from a live scan):
   ✦ CORS FP STORM FIXED       — a live run produced 21 "High CORS EXPLOITABLE"
                                findings, incl. the site reflecting its OWN origin
@@ -281,7 +300,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.2.1"
+VERSION  = "5.3.0"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -2388,6 +2407,143 @@ def _check_live_one(host: str):
 def check_live(hosts: list) -> list:
     results = threaded_map(_check_live_one, hosts, label="live")
     return [r for _, r in results if r]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# v5.3 — CONTENT DISCOVERY (hidden folders / files) + body secret extraction
+# A high-signal wordlist aimed at HIDDEN & SENSITIVE content (where P1 creds live),
+# not a full dirbust. 404-baseline aware, threaded. Runs per live host so the whole
+# subdomain surface is covered, not just the homepage.
+# ══════════════════════════════════════════════════════════════════════════════
+CONTENT_DIRS = [
+    "admin","administrator","api","api/v1","api/v2","app","apps","auth","backup","backups",
+    "bin","build","cgi-bin","config","console","dashboard","data","db","debug","dev","dist",
+    "docs","download","downloads","export","files","git","includes","internal","invoices",
+    "lib","log","logs","management","manager","media","migrations","monitoring","node_modules",
+    "old","panel","phpmyadmin","adminer","portal","private","prod","public","release","reports",
+    "rest","scripts","secure","secret","secrets","server-status","services","settings","setup",
+    "sql","src","staging","static","storage","store","swagger","system","temp","test","tests",
+    "tmp","tools","upload","uploads","user","users","vendor","web","webadmin","wp-admin",
+    "wp-content","wp-includes",".git",".svn",".well-known",".aws",".vscode",".idea",
+    "actuator","actuator/env","actuator/health","jolokia","metrics","env","configprops",
+]
+CONTENT_FILES = [
+    ".env",".env.local",".env.dev",".env.prod",".env.production",".env.backup",".env.save",
+    ".env.old",".env.bak","env.js","config.js","config.json","config.yml","config.yaml",
+    "config.php","configuration.php","settings.py","settings.json","local.settings.json",
+    "appsettings.json","appsettings.Development.json","web.config","wp-config.php","wp-config.php.bak",
+    "docker-compose.yml","docker-compose.yaml","Dockerfile",".dockercfg",".dockerconfigjson",
+    "package.json","composer.json","composer.lock",".npmrc",".yarnrc","yarn.lock",
+    "credentials","credentials.json","secrets.json","secret.json","service-account.json",
+    "firebase.json",".firebaserc","gcp-credentials.json","aws-credentials",".aws/credentials",
+    "backup.sql","dump.sql","database.sql","db.sql","db_backup.sql","data.sql","mysql.sql",
+    "backup.zip","backup.tar.gz","backup.tar","site.zip","www.zip","web.zip","app.zip","public.zip",
+    ".DS_Store",".git/config",".git/HEAD",".gitignore",".gitlab-ci.yml",".travis.yml",
+    "robots.txt","sitemap.xml","crossdomain.xml","phpinfo.php","info.php","test.php","debug.php",
+    "debug.log","error.log","access.log","npm-debug.log","id_rsa","id_rsa.pub",".htpasswd",".htaccess",
+    "swagger.json","swagger.yaml","openapi.json","openapi.yaml","api-docs","graphql","server.js",
+    ".env.example","Makefile","Procfile","terraform.tfstate",".terraform/terraform.tfstate",
+]
+# backup/leak extensions applied to a few seed names
+_BACKUP_SEEDS = ["index","config","app","application","main","backup","db","database","www",
+                 "site","admin","web","server","settings","users","dump"]
+_BACKUP_EXTS  = [".bak",".old",".zip",".tar.gz",".sql",".save",".orig",".txt",".swp","~",".1"]
+
+
+def _content_candidates(extra_dirs=None) -> list:
+    out = []
+    for d in CONTENT_DIRS + (extra_dirs or []):
+        out.append("/" + d.strip("/") + "/")
+    for f in CONTENT_FILES:
+        out.append("/" + f.lstrip("/"))
+    for seed in _BACKUP_SEEDS:
+        for ext in _BACKUP_EXTS:
+            out.append(f"/{seed}{ext}")
+    seen, uniq = set(), []
+    for p in out:
+        if p not in seen:
+            seen.add(p); uniq.append(p)
+    return uniq
+
+
+def scan_body_secrets(url: str, body: bytes) -> list:
+    """Run the secret regexes over ANY response body (env/config/backup/JS),
+    returning masked findings — this is what turns a discovered file into a P1."""
+    findings = []
+    try:
+        text = body.decode("utf-8", "replace")
+    except Exception:
+        return findings
+    if len(text) > 400000:
+        text = text[:400000]
+    seen = set()
+    for name, pat in JS_SECRET_PATTERNS.items():
+        if name == "Internal IP":               # low value on its own
+            continue
+        for match in re.findall(pat, text):
+            tok = _longest_token(match)
+            if not tok or len(tok) < 8 or tok in seen:
+                continue
+            seen.add(tok)
+            masked = tok[:4] + "***" + tok[-4:] if len(tok) > 12 else "***"
+            findings.append({"severity": "High", "category": "exposed-credential",
+                "title": f"Exposed credential: {name}",
+                "url": url,
+                "evidence": f"{name} found in {url} (MASKED): {masked}",
+                "command": f'curl -s "{url}"   # locate the {name} and validate it',
+                "remediation": f"Rotate the {name} immediately; remove it from the served file; move secrets to a vault/env."})
+            if len(findings) >= 12:
+                return findings
+    return findings
+
+
+def discover_content(base_url: str, extra_dirs=None, max_candidates: int = 500) -> dict:
+    """Brute-force hidden folders/files on one host. 404-baseline aware.
+
+    Returns {"findings":[...], "hits":[(path,status,len)], "forbidden":[urls]}.
+    Sensitive 200 bodies are scanned for secrets (exposed-credential findings)."""
+    base = base_url.rstrip("/")
+    rnd = "/zz" + "".join(random.choices(string.ascii_lowercase, k=16)) + "zz/"
+    base_sig, base_status = None, None
+    try:
+        bs, _bh, bb = http_get(base + rnd, follow=False, timeout=8)
+        base_status, base_sig = bs, _norm_body(bb)
+    except Exception:
+        pass
+    cands = _content_candidates(extra_dirs)[:max_candidates]
+
+    def _probe(path):
+        url = base + path
+        try:
+            st, hdrs, body = http_get(url, follow=False, timeout=8)
+        except Exception:
+            return None
+        if st in (404, 410) or st >= 500:
+            return None
+        sig = _norm_body(body)
+        if base_sig and sig == base_sig and (base_status is None or st == base_status):
+            return None                               # same as catch-all 404 page
+        ct = norm_headers(hdrs).get("content-type", "")
+        return {"path": path, "url": url, "status": st, "len": len(body or b""),
+                "ct": ct, "body": body if st == 200 else b""}
+
+    results = [r for _, r in threaded_map(_probe, cands, label="content") if r]
+    findings, hits, forbidden = [], [], []
+    for r in results:
+        hits.append((r["path"], r["status"], r["len"]))
+        if r["status"] in (401, 403):
+            forbidden.append(r["url"])
+        # sensitive 200 non-HTML → exposure + secret scan
+        if r["status"] == 200 and r["len"] > 0 and not is_html(r["ct"], r["body"]):
+            sev = endpoint_severity(r["url"])
+            findings.append({"severity": sev if sev != "Info" else "Low", "category": "exposure",
+                "title": f"Hidden file/dir exposed: {r['path']}",
+                "url": r["url"],
+                "evidence": f"HTTP 200, {r['len']} bytes, {r['ct']} (distinct from the 404 page).",
+                "command": f'curl -si "{r["url"]}"',
+                "remediation": "Remove from webroot or require auth; verify it exposes no secrets/source/data."})
+            findings.extend(scan_body_secrets(r["url"], r["body"]))
+    return {"findings": findings, "hits": hits, "forbidden": forbidden}
 
 def _sweep_one(base_url: str, path: str):
     url = base_url.rstrip("/") + path
@@ -4855,6 +5011,12 @@ def main():
                     help="On 401/403 endpoints, try path-normalisation (dot-encoding / ..;) + X-Forwarded-* spoofs for a 200")
     ap.add_argument("--tls-downgrade",        action="store_true", dest="tls_downgrade",
                     help="Flag https endpoints that 3xx-redirect to cleartext http://")
+    ap.add_argument("--content",              action="store_true",
+                    help="Brute-force hidden folders/files per host (content discovery) + scan found files for secrets")
+    ap.add_argument("--max-hosts",            type=int, default=25, dest="max_hosts",
+                    help="Scan up to N live subdomains with the per-host modules (default 25; raise to cover every host)")
+    ap.add_argument("--all-hosts",            action="store_true", dest="all_hosts",
+                    help="Scan EVERY live subdomain (overrides --max-hosts)")
     ap.add_argument("--deep",                 action="store_true",
                     help="DEEP active injection across ALL discovered params: SQLi (error/boolean/time), "
                          "cmdi, NoSQLi, LFI, open-redirect, SSRF, XSS, SSTI. Time/cmdi/OOB probes need --active.")
@@ -4929,8 +5091,9 @@ def main():
     # --redteam: full coverage + manual playbook + every bypass module + deep injection
     if args.redteam:
         args.full = True
-        args.manual = args.tools = args.deep = True
+        args.manual = args.tools = args.deep = args.content = True
         args.access_bypass = args.tls_downgrade = True
+        args.all_hosts = True
 
     # --full enables every module
     if args.full:
@@ -4939,7 +5102,7 @@ def main():
         args.race = args.idor = args.lfi_xxe = args.wayback = args.param_mine = True
         args.cve = args.idn = args.cache_poison = args.lib_versions = True
         args.access_bypass = args.tls_downgrade = args.xss = True
-        args.manual = args.tools = args.deep = args.cve_feed = True
+        args.manual = args.tools = args.deep = args.cve_feed = args.content = True
 
     # --deep needs the discovery modules to have something to test
     if args.deep:
@@ -5000,7 +5163,8 @@ def main():
 
     # 2. DNS + takeover
     console.print("\n[bold]2. DNS + Takeover + IDN[/bold]" if HAS_RICH else "\n2. DNS")
-    dns_records = resolve_dns(result.subdomains[:40])
+    _sub_cap = 10000 if getattr(args, "all_hosts", False) else max(40, args.max_hosts * 3)
+    dns_records = resolve_dns(result.subdomains[:_sub_cap])
     result.dns_records = dns_records
     for host, rec in list(dns_records.items())[:10]:
         s = "✓" if rec["live"] else "✗"
@@ -5019,11 +5183,12 @@ def main():
 
     # 3. Live hosts + tech
     console.print("\n[bold]3. Live Hosts + Tech Fingerprint[/bold]" if HAS_RICH else "\n3. Live Hosts")
+    _host_cap = 10000 if getattr(args, "all_hosts", False) else max(1, args.max_hosts)
     candidate = [h for h,r in dns_records.items() if r["live"]] or [domain]
-    live = check_live(candidate[:20])
+    live = check_live(candidate[:max(_host_cap, 20)])
     result.live_hosts = live
     console.print(f"  {len(live)} live host(s)")
-    for lh in live:
+    for lh in live[:_host_cap]:
         h_resp, html_body = {}, ""
         try:
             _, h_resp, raw_b = http_get(lh["url"], timeout=6)
@@ -5034,6 +5199,11 @@ def main():
 
     scan_urls = list({h["url"] for h in live}) or [base_url]
     primary   = args.url or scan_urls[0]
+    # cov_hosts: the full set of live hosts the per-host modules iterate (every
+    # subdomain, up to the cap) — replaces the old scan_urls[:3]/[:5] limits.
+    cov_hosts = scan_urls[:_host_cap]
+    console.print(f"  → per-host modules will cover {len(cov_hosts)} host(s)"
+                  if HAS_RICH else f"  covering {len(cov_hosts)} host(s)")
 
     # 4. WAF fingerprinting
     if args.waf:
@@ -5048,7 +5218,7 @@ def main():
 
     # 5. Endpoint sweep
     console.print("\n[bold]5. Sensitive Endpoint Sweep[/bold]" if HAS_RICH else "\n5. Endpoints")
-    for url in scan_urls[:5]:
+    for url in cov_hosts:
         ep_f, ep_p = sweep_endpoints(url)
         for f in ep_f:
             sev = endpoint_severity(f["url"])
@@ -5063,7 +5233,7 @@ def main():
 
     # 6. Security headers + cookies
     console.print("\n[bold]6. Security Headers & Cookie Audit[/bold]" if HAS_RICH else "\n6. Headers + Cookies")
-    for url in scan_urls[:5]:
+    for url in cov_hosts:
         hf, hp = check_headers(url)
         # Consolidate all *missing* security headers for this host into ONE finding
         # (a triager does not want 6-9 separate Low rows per host). Specific CSP
@@ -5138,15 +5308,34 @@ def main():
 
     # 9. JWKS / source maps
     console.print("\n[bold]9. Exposure Check[/bold]" if HAS_RICH else "\n9. Exposures")
-    for url in scan_urls[:5]:
+    for url in cov_hosts:
         for ef in check_exposures(url):
             all_findings.append({"severity":ef["severity"],"category":"exposure","title":ef["title"],"url":ef["url"],"command":ef["command"],"evidence":f"{ef.get('content_type','')} | {ef.get('snippet','')}","remediation":ef["remediation"]})
 
     # 9b. Spring Actuator secret extraction (env/configprops/heapdump)
     console.print("\n[bold]9b. Spring Actuator Secrets[/bold]" if HAS_RICH else "\n9b. Actuator")
-    for url in scan_urls[:5]:
+    for url in cov_hosts:
         for af in audit_actuator(url):
             all_findings.append(af)
+
+    # 9c. Content discovery — hidden folders/files per host + secret extraction
+    if getattr(args, "content", False):
+        console.print("\n[bold]9c. Content Discovery (hidden folders/files)[/bold]" if HAS_RICH else "\n9c. Content Discovery")
+        cd_forbidden = []
+        for url in cov_hosts:
+            res = discover_content(url)
+            for cf in res["findings"]:
+                all_findings.append(cf)
+            cd_forbidden.extend(res["forbidden"])
+            if res["hits"]:
+                console.print(f"  {url}: {len(res['hits'])} path(s), "
+                              f"{len(res['forbidden'])} forbidden, "
+                              f"{len(res['findings'])} finding(s)")
+        # feed discovered 401/403 paths into the access-control bypass engine
+        if getattr(args, "access_bypass", False) and cd_forbidden:
+            for fu in list(dict.fromkeys(cd_forbidden))[:40]:
+                for bf in detect_access_control_bypass(fu):
+                    all_findings.append(bf)
 
     # 10. GraphQL
     if args.graphql:
@@ -5216,7 +5405,7 @@ def main():
     # 17d. Access-control bypass on 401/403 endpoints (path-norm + header spoof)
     if getattr(args, "access_bypass", False):
         console.print("\n[bold]17d. Access-Control Bypass[/bold]" if HAS_RICH else "\n17d. Access-Control Bypass")
-        ac_targets = list(dict.fromkeys(scan_urls[:5] + [lh["url"] for lh in live]))
+        ac_targets = list(dict.fromkeys(cov_hosts + [lh["url"] for lh in live]))
         for url in ac_targets:
             for bf in detect_access_control_bypass(url): all_findings.append(bf)
 
@@ -5230,10 +5419,14 @@ def main():
     all_endpoints, all_routes = set(), set()
     if args.js:
         console.print("\n[bold]18. JS Secrets & Endpoints[/bold]" if HAS_RICH else "\n18. JS Secrets")
-        js_urls, nxt_routes = collect_js_urls(primary)
-        all_routes.update(nxt_routes)
+        js_urls = []
+        for _hurl in cov_hosts[:8]:                 # collect JS across hosts, not just primary
+            ju_list, nxt_routes = collect_js_urls(_hurl)
+            js_urls.extend(ju_list)
+            all_routes.update(nxt_routes)
+        js_urls = list(dict.fromkeys(js_urls))
         all_oauth = set()
-        for ju in js_urls[:35]:
+        for ju in js_urls[:60]:
             sec_list, ep_list = scan_js_secrets(ju)
             all_endpoints.update(ep_list)
             try:
@@ -5304,7 +5497,7 @@ def main():
     # 23. CVE fingerprints
     if args.cve:
         console.print("\n[bold]23. CVE Fingerprints[/bold]" if HAS_RICH else "\n23. CVE")
-        for url in scan_urls[:5]:
+        for url in cov_hosts:
             for cf in check_cve_fingerprints(url): all_findings.append(cf)
 
     # 23b. Live NVD CVE feed — fresh CVEs matched to detected technologies

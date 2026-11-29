@@ -1,5 +1,28 @@
 # Changelog
 
+## 5.3.0 — deep coverage: every subdomain, every folder, exposed creds (2026)
+
+Addressed the core complaint that the scanner wasn't checking the whole site
+("every subdomain, every folder, hidden exposed credentials").
+
+Added / changed
+- **Every live subdomain.** The per-host modules (endpoint sweep, headers,
+  exposures, Actuator, CVE fingerprints, access-control bypass, JS secrets) no
+  longer cap at the first 3–5 hosts — they iterate **all live hosts** up to
+  `--max-hosts` (default 25). `--all-hosts` removes the cap; `--redteam`/`--full`
+  enable it automatically. Subdomain-resolution and live-check caps scale with it.
+- **Content discovery (`--content`)** — `discover_content()` brute-forces a
+  ~250-path high-signal wordlist (dirs, `.env`/config/backup files, `.git`/`.svn`/
+  `.aws`, actuator, DB dumps) **per host**, 404-baseline aware so catch-all pages
+  don't false-positive. Discovered 401/403 paths are piped into the 403-bypass
+  engine; readable 200 files are scanned for secrets.
+- **Exposed credential = P1.** `scan_body_secrets()` runs the full secret-regex
+  set over ANY discovered file body (.env/config/backup/JS) and reports **masked**
+  High `exposed-credential` findings. Combined with the Actuator extractor, a
+  readable `.env`/`credentials.json` now surfaces as a credential leak.
+- Tests: +4 (body-secret masking, candidate coverage, 404-baseline skip, find).
+  **70 pass.**
+
 ## 5.2.1 — CORS false-positive fix + Spring Actuator secret extraction (2026)
 
 Found by a live `--full` scan that produced **21 "High CORS EXPLOITABLE"** findings —
