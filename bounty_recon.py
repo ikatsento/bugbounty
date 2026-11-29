@@ -300,7 +300,16 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.3.0"
+VERSION  = "5.4.0"
+# v5.4.0 — SPA API-surface discovery + unauth data-exposure verdict:
+#   • reads runtime config (assets/config*.json, mf-manifest.json, environment.json)
+#     to recover the REAL API base of Angular/React/Module-Federation SPAs
+#   • flags server-side URL-fetch (SSRF) surfaces declared in config
+#   • scans every unauth-reachable body for PII (email/phone/JMBG/IBAN/card/name/DOB/
+#     address/balance) and credentials (password/JWT/AWS/GCP/Stripe/privkey/DB/DSN)
+#   • gzip/brotli/deflate decompression on fetched bodies (_fetch_text)
+#   • FIX: path-normalisation ACL bypass now SPA-baseline aware — no more
+#     ".env%2f -> 200" false positives from the app shell catch-all
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -3405,6 +3414,20 @@ def detect_access_control_bypass(url: str) -> list:
     origin = f"{parts.scheme}://{parts.netloc}"
     path = parts.path or "/"
 
+    # SPA/catch-all guard: on a single-page app, a random bogus path returns
+    # HTTP 200 serving the app shell. A "bypass" whose body matches that shell
+    # is NOT access to protected content — it is the public index. Learn the
+    # shell signature once so those 200s are rejected (kills the .env%2f FP).
+    import random as _rnd, string as _st
+    _spa_sig = ""
+    try:
+        _rp = origin + "/" + "".join(_rnd.choice(_st.ascii_lowercase) for _ in range(20)) + "/zz" + str(_rnd.randint(1000, 9999))
+        _ss, _, _sb = http_get(_rp, follow=False)
+        if _ss == 200:
+            _spa_sig = _norm_body(_sb)
+    except Exception:
+        pass
+
     def _confirmed(variant_url: str, headers=None, method: str = "GET") -> tuple:
         """200-content bypass: request once, re-confirm stable. Returns (ok, body)."""
         try:
@@ -3422,6 +3445,8 @@ def detect_access_control_bypass(url: str) -> list:
             return (False, b"")
         if not _candidate_bypass(v2s, v2b, base_body):
             return (False, b"")
+        if _spa_sig and _norm_body(v2b) == _spa_sig:
+            return (False, b"")      # just the SPA catch-all shell — not a bypass
         return (True, v2b)
 
     def _confirmed_change(variant_url: str, headers=None, method: str = "GET") -> tuple:
@@ -4977,6 +5002,182 @@ def generate_manual_playbook(result: "ScanResult", domain: str, base_url: str,
                         encoding="utf-8")
 
 
+# ══════════════════════════════════════════════════════════════════════════
+#  SPA runtime-config / API-surface discovery  +  data-exposure verdict
+#  The real API base of a modern SPA (Angular/React/Module-Federation) lives
+#  in a runtime config JSON, NOT in the minified bundle. This module reads it,
+#  probes the real endpoints baseline-aware, and scans every reachable body
+#  for live PII / credentials — producing an unauth data-exposure verdict.
+# ══════════════════════════════════════════════════════════════════════════
+_RUNTIME_CONFIG_PATHS = [
+    "/assets/config/config.json","/assets/config.json","/assets/app-config.json",
+    "/assets/configs/config.json","/assets/environment.json","/assets/env.json",
+    "/assets/data/config.json","/config.json","/app-config.json","/env.json",
+    "/mf-manifest.json","/remoteEntry.js","/assets/runtime-config.json",
+    "/assets/settings.json","/assets/i18n/config.json","/manifest.json",
+]
+_CFG_KEY_RE = re.compile(r'(api|base|url|endpoint|host|gateway|remote|cometd|proxy|'
+                         r'backend|service|auth|oauth|wallet|payment|socket|ws|dsn)', re.I)
+_SSRF_PARAM_RE = re.compile(r'[?&](url|target|dest|uri|path|src|image|redirect|u|link|r)=', re.I)
+
+# ── PII / credential detectors (incl. Serbian JMBG + IBAN for .rs targets) ──
+_PII_PATTERNS = {
+    "Email":            re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'),
+    "Phone (intl/RS)":  re.compile(r'(?<!\d)(?:\+381|00381|0)6\d[\s/-]?\d{3}[\s/-]?\d{3,4}(?!\d)'),
+    "JMBG (RS nat ID)": re.compile(r'(?<!\d)\d{13}(?!\d)'),
+    "IBAN":             re.compile(r'\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b'),
+    "Credit card":      re.compile(r'\b(?:4\d{12}(?:\d{3})?|5[1-5]\d{14}|3[47]\d{13})\b'),
+    "Full name field":  re.compile(r'"(?:firstName|lastName|fullName|first_name|last_name|ime|prezime)"\s*:\s*"[^"]{2,40}"', re.I),
+    "DOB field":        re.compile(r'"(?:dob|dateOfBirth|birthDate|datum_rodjenja)"\s*:\s*"[^"]+"', re.I),
+    "Address field":    re.compile(r'"(?:address|adresa|street|city|grad|postalCode)"\s*:\s*"[^"]{2,}"', re.I),
+    "Balance/amount":   re.compile(r'"(?:balance|saldo|amount|iznos|wallet|funds)"\s*:\s*-?\d', re.I),
+}
+_CRED_PATTERNS = {
+    "Password field":   re.compile(r'"(?:password|passwd|pwd|lozinka|pass)"\s*:\s*"[^"]{3,}"', re.I),
+    "Bearer/JWT":       re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b'),
+    "AWS access key":   re.compile(r'\bAKIA[0-9A-Z]{16}\b'),
+    "Google API key":   re.compile(r'\bAIza[0-9A-Za-z_-]{35}\b'),
+    "Stripe live key":  re.compile(r'\bsk_live_[0-9A-Za-z]{10,}\b'),
+    "Slack token":      re.compile(r'\bxox[baprs]-[0-9A-Za-z-]{10,}\b'),
+    "Private key":      re.compile(r'-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----'),
+    "DB conn string":   re.compile(r'\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|amqp)://[^\s"\'<>]+', re.I),
+    "Sentry DSN":       re.compile(r'https://[0-9a-f]+@[a-z0-9.-]+/\d+', re.I),
+    "Generic secret":   re.compile(r'"(?:api[_-]?key|apikey|secret|client[_-]?secret|access[_-]?token|auth[_-]?token|private[_-]?key)"\s*:\s*"[^"]{8,}"', re.I),
+}
+
+def _decompress(body: bytes, enc: str) -> bytes:
+    """Decode gzip/deflate/brotli bodies (http_get may hand back raw compressed bytes)."""
+    enc = (enc or "").lower()
+    try:
+        if "br" in enc:
+            try: import brotli; return brotli.decompress(body)
+            except Exception:
+                try: import brotlicffi; return brotlicffi.decompress(body)
+                except Exception: return body
+        if "gzip" in enc or body[:2] == b"\x1f\x8b":
+            import gzip; return gzip.decompress(body)
+        if "deflate" in enc:
+            import zlib
+            try: return zlib.decompress(body)
+            except Exception: return zlib.decompress(body, -zlib.MAX_WBITS)
+    except Exception:
+        return body
+    # heuristic: looks binary but is gzip-magic
+    if body[:2] == b"\x1f\x8b":
+        try: import gzip; return gzip.decompress(body)
+        except Exception: pass
+    return body
+
+def _fetch_text(url: str, extra_headers: dict = None):
+    """http_get forcing identity encoding; returns (status, headers, decoded_text, raw_body)."""
+    hdrs = {"Accept-Encoding": "identity", "Accept": "application/json,text/plain,*/*"}
+    if extra_headers: hdrs.update(extra_headers)
+    try:
+        st, h, body = http_get(url, headers=hdrs, timeout=8)
+    except Exception:
+        return 0, {}, "", b""
+    enc = ""
+    try: enc = (h.get("content-encoding","") if hasattr(h, "get") else "")
+    except Exception: pass
+    if enc or body[:2] == b"\x1f\x8b":
+        body = _decompress(body, enc)
+    return st, h, body.decode("utf-8","replace"), body
+
+def _sig_body(raw: bytes) -> str:
+    return _norm_body(raw)   # reuse the SPA catch-all signature helper
+
+def _walk_cfg(obj, out, path=""):
+    if isinstance(obj, dict):
+        for k, v in obj.items(): _walk_cfg(v, out, f"{path}.{k}" if path else str(k))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj): _walk_cfg(v, out, f"{path}[{i}]")
+    elif isinstance(obj, str):
+        if obj.startswith(("http://","https://","/")) and len(obj) > 1: out.append((path, obj))
+
+def discover_spa_api_surface(base_url: str) -> dict:
+    """Read runtime config files, return {config_hits, api_bases, ssrf_surfaces, extra_paths}."""
+    from urllib.parse import urlparse as _up
+    base = base_url.rstrip("/"); host = _up(base).netloc
+    hits, api_bases, ssrf, extra_paths = [], [], [], set()
+    for p in _RUNTIME_CONFIG_PATHS:
+        st, hdrs, txt, body = _fetch_text(base + p)
+        if st != 200 or len(body) < 2: continue
+        pairs = []
+        try: _walk_cfg(json.loads(txt), pairs)
+        except Exception:
+            for m in re.finditer(r'["\']((?:https?://|/)[^"\']{3,160})["\']', txt): pairs.append(("<raw>", m.group(1)))
+        for key, val in pairs:
+            interesting = bool(_CFG_KEY_RE.search(key)) or key == "<raw>"
+            if interesting: hits.append({"file": p, "key": key, "value": val})
+            if not interesting: continue
+            if _SSRF_PARAM_RE.search(val):
+                ssrf.append(val)
+            elif val.startswith("http"):
+                api_bases.append(val)
+                pu = _up(val)
+                if pu.netloc == host and pu.path not in ("","/"): extra_paths.add(pu.path.rstrip("/"))
+            elif val.startswith("/"):
+                extra_paths.add(val.rstrip("/"))
+    return {"config_hits": hits, "api_bases": sorted(set(api_bases)),
+            "ssrf_surfaces": sorted(set(ssrf)), "extra_paths": sorted(extra_paths)}
+
+def scan_pii_credentials(text: str, source: str) -> list:
+    """Return exposure findings for PII/credentials present in `text`."""
+    found = []
+    for label, pat in _CRED_PATTERNS.items():
+        ms = pat.findall(text)
+        if ms:
+            sample = (ms[0] if isinstance(ms[0], str) else str(ms[0]))[:60]
+            found.append({"kind": "CREDENTIAL", "label": label, "count": len(ms),
+                          "sample": sample, "source": source})
+    for label, pat in _PII_PATTERNS.items():
+        ms = pat.findall(text)
+        if not ms: continue
+        # JMBG FP guard: 13-digit runs are common in minified JS → require >=3 distinct
+        if label == "JMBG (RS nat ID)" and len(set(ms)) < 3: continue
+        if label == "Email":
+            ms = [e for e in ms if not e.lower().endswith((".png",".svg",".js",".css",".jpg"))
+                  and "example.com" not in e.lower() and "sentry" not in e.lower()]
+            if not ms: continue
+        sample = ", ".join(sorted(set(str(m) for m in ms))[:3])[:80]
+        found.append({"kind": "PII", "label": label, "count": len(ms),
+                      "sample": sample, "source": source})
+    return found
+
+def data_exposure_verdict(base_url: str, extra_headers: dict = None) -> dict:
+    """Unauthenticated data-exposure verdict: discover surface, fetch it, scan bodies
+    for PII/credentials, classify each vs the SPA catch-all baseline."""
+    import random as _rnd, string as _st
+    base = base_url.rstrip("/")
+    surface = discover_spa_api_surface(base)
+    # SPA baseline
+    spa_sig = ""
+    try:
+        rp = base + "/" + "".join(_rnd.choice(_st.ascii_lowercase) for _ in range(18)) + "/z" + str(_rnd.randint(1000,9999))
+        ss, _, _, sb = _fetch_text(rp)
+        if ss == 200: spa_sig = _sig_body(sb)
+    except Exception: pass
+
+    exposures, probed = [], []
+    # scan the config files themselves + discovered same-host paths
+    targets = [base + p for p in _RUNTIME_CONFIG_PATHS]
+    targets += [base + (ep if ep.startswith("/") else "/"+ep) for ep in surface["extra_paths"]]
+    targets = list(dict.fromkeys(targets))
+    for url in targets:
+        st, hdrs, txt, body = _fetch_text(url, extra_headers)
+        if st == 0: continue
+        low = txt[:3000].lower()
+        waf = any(m in low for m in ("access denied","edgesuite","forbidden","unsupported request","attention required"))
+        shell = bool(spa_sig and _sig_body(body) == spa_sig)
+        cls = "WAF-BLOCKED" if waf else ("AUTH-GATED" if st in (401,403) else
+              ("SPA-SHELL" if shell else ("REAL" if st < 400 else f"HTTP-{st}")))
+        probed.append({"url": url, "status": st, "class": cls, "len": len(body)})
+        if cls in ("REAL",) and st == 200:
+            for ex in scan_pii_credentials(txt, url): exposures.append(ex)
+    return {"surface": surface, "spa_baseline": bool(spa_sig),
+            "probed": probed, "exposures": exposures}
+
+
 def main():
     ap = argparse.ArgumentParser(
         description=f"bounty_recon.py v{VERSION} — Bug Bounty Passive Recon & Misconfiguration Scanner",
@@ -5436,6 +5637,48 @@ def main():
             for sf in sec_list:
                 all_findings.append({"severity":sf["severity"],"category":"js-secrets","title":f"Secret in JS: {sf.get('type',sf.get('detail',''))}","url":sf["url"],"command":sf.get("command",""),"evidence":f"{sf.get('detail','')} | Sample: {sf.get('sample','')}","remediation":sf.get("remediation","")})
         if all_oauth: result.oauth_params = sorted(list(all_oauth))
+
+    # 18b. SPA runtime-config / API surface + data-exposure verdict
+    if args.js:
+        console.print("\n[bold]18b. SPA API Surface & Data-Exposure Verdict[/bold]" if HAS_RICH else "\n18b. SPA API Surface & Data-Exposure Verdict")
+        for _hurl in cov_hosts[:4]:
+            try:
+                dv = data_exposure_verdict(_hurl)
+            except Exception as _e:
+                console.print(f"  (verdict error on {_hurl}: {_e})"); continue
+            surf = dv["surface"]
+            if surf["api_bases"] or surf["ssrf_surfaces"] or surf["extra_paths"]:
+                console.print(f"  {_hurl}: api_bases={len(surf['api_bases'])} "
+                              f"ssrf_surfaces={len(surf['ssrf_surfaces'])} paths={len(surf['extra_paths'])}")
+            for b in surf["api_bases"][:30]:
+                all_endpoints.add(b)
+                all_findings.append({"severity":"Info","category":"api-surface",
+                    "title":"Real API base discovered in runtime config","url":b,
+                    "command":f'curl -sk "{b}"',"evidence":"From SPA runtime config (assets/config*.json / mf-manifest.json)",
+                    "remediation":"N/A — informational; enumerate authenticated endpoints under this base"})
+            for s in surf["ssrf_surfaces"]:
+                all_findings.append({"severity":"Medium","category":"ssrf",
+                    "title":"Server-side URL-fetch surface (SSRF candidate) in runtime config","url":s,
+                    "command":f'curl -sk "{s.split("?")[0]}?url=http://169.254.169.254/latest/meta-data/"',
+                    "evidence":f"Config exposes a server-side fetcher: {s[:120]}",
+                    "remediation":"Allowlist destinations server-side; reject internal/metadata IPs; needs manual proof of arbitrary fetch"})
+            for ex in dv["exposures"]:
+                sev = "High" if ex["kind"] == "CREDENTIAL" else "Medium"
+                if ex["label"] in ("Private key","AWS access key","Stripe live key","DB conn string"): sev = "Critical"
+                if ex["label"] == "Sentry DSN":   # public-by-design client ingestion key — not a secret
+                    sev = "Info"
+                    ex = {**ex, "label": "Sentry DSN (public-by-design; reveals internal host)"}
+                all_findings.append({"severity":sev,"category":"data-exposure",
+                    "title":f"Unauthenticated {ex['kind']} exposure: {ex['label']} ({ex['count']}×)",
+                    "url":ex["source"],"command":f'curl -sk "{ex["source"]}"',
+                    "evidence":f"{ex['kind']} `{ex['label']}` in unauth response. Sample: {ex['sample']}",
+                    "remediation":"Require auth; remove sensitive data from client-reachable responses; rotate any live credential"})
+            real = [p for p in dv["probed"] if p["class"] == "REAL"]
+            shells = sum(1 for p in dv["probed"] if p["class"] == "SPA-SHELL")
+            console.print(f"    verdict: {len(real)} real unauth resource(s), "
+                          f"{len([e for e in dv['exposures'] if e['kind']=='CREDENTIAL'])} credential / "
+                          f"{len([e for e in dv['exposures'] if e['kind']=='PII'])} PII hit(s); "
+                          f"{shells} SPA-shell responses suppressed.")
 
     # 19. Wayback + param mining
     if args.wayback or args.param_mine:
