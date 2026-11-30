@@ -61,10 +61,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="exclusion rule (repeatable)")
 
     rg = p.add_argument_group("scan options")
-    rg.add_argument("--all", action="store_true",
-                    help="run EVERYTHING: subs + passive detectors + URL harvest + "
-                         "CVE + nuclei + dalfox + active injection testing, and "
-                         "write <domain>.{md,json,sarif}")
+    rg.add_argument("--all", "--full", dest="all", action="store_true",
+                    help="run EVERYTHING (recon + content discovery + JS intel + "
+                         "CVE + nuclei + dalfox + sqlmap + all active injection "
+                         "testing) and write <domain>.{md,json,sarif}")
     rg.add_argument("--no-subs", action="store_true", help="skip sub-domain enumeration")
     rg.add_argument("--nuclei", action="store_true", help="run nuclei (if installed)")
     rg.add_argument("--crawl", action="store_true",
