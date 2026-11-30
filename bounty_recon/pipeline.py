@@ -8,7 +8,8 @@ from typing import Callable
 from bounty_recon import scope as _scope
 from bounty_recon.core.http import close_client
 from bounty_recon.core.models import ScanResult
-from bounty_recon.detect import DETECTORS
+from bounty_recon import cve as cve_engine
+from bounty_recon.detect import ACTIVE_DETECTORS, PASSIVE_DETECTORS
 from bounty_recon.orchestrate.nuclei import run_nuclei
 from bounty_recon.orchestrate.dalfox import run_dalfox
 from bounty_recon.orchestrate.urls import harvest_urls
@@ -29,8 +30,11 @@ class ScanConfig:
     run_nuclei: bool = False
     harvest_urls: bool = False
     run_dalfox: bool = False
+    active: bool = False          # enable payload-sending native detectors
+    run_cve: bool = False         # version-aware CVE fingerprinting
     max_hosts: int = 25
     max_dalfox_urls: int = 150
+    max_active_urls: int = 150
     log: Callable[[str], None] = field(default=print)
 
 
@@ -84,10 +88,10 @@ def run_scan(cfg: ScanConfig, sc: _scope.Scope) -> ScanResult:
             _log(cfg, f"    {len(urls)} URL(s), {len(param_urls)} with parameters; "
                       f"surface classes: {', '.join(result.surface) or 'none'}")
 
-        # 4. Native detectors (header posture, CORS).
+        # 4. Passive native detectors (header posture, CORS, secrets, exposures).
         if cfg.run_detectors and live_urls:
-            _log(cfg, "[*] Running native detectors...")
-            for name, fn in DETECTORS.items():
+            _log(cfg, "[*] Running passive detectors...")
+            for name, fn in PASSIVE_DETECTORS.items():
                 for url in live_urls:
                     try:
                         for f in fn(url, result):
@@ -96,6 +100,37 @@ def run_scan(cfg: ScanConfig, sc: _scope.Scope) -> ScanResult:
                         raise
                     except Exception:
                         pass
+
+        # 4b. CVE fingerprinting (version-aware) per live host.
+        if cfg.run_cve and live_urls:
+            _log(cfg, "[*] Fingerprinting for known CVEs...")
+            before = len(result.findings)
+            for url in live_urls:
+                try:
+                    for f in cve_engine.run(url, result):
+                        result.add(f)
+                except _scope.ScopeError:
+                    raise
+                except Exception:
+                    pass
+            _log(cfg, f"    CVE: {len(result.findings) - before} finding(s)/lead(s)")
+
+        # 4c. Active (payload-sending) detectors over parameterized URLs.
+        if cfg.active and param_urls:
+            targets = param_urls[: cfg.max_active_urls]
+            _log(cfg, f"[*] Active injection testing on {len(targets)} URL(s): "
+                      f"{', '.join(ACTIVE_DETECTORS)}")
+            before = len(result.findings)
+            for name, fn in ACTIVE_DETECTORS.items():
+                for url in targets:
+                    try:
+                        for f in fn(url, result):
+                            result.add(f)
+                    except _scope.ScopeError:
+                        raise
+                    except Exception:
+                        pass
+            _log(cfg, f"    active: {len(result.findings) - before} finding(s)")
 
         # 5. Orchestrated tooling (nuclei).
         if cfg.run_nuclei and live_urls:

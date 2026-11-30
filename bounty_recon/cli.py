@@ -62,14 +62,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     rg = p.add_argument_group("scan options")
     rg.add_argument("--all", action="store_true",
-                    help="run EVERYTHING: subs + detectors + URL harvest + "
-                         "nuclei + dalfox, and write <domain>.{md,json,sarif}")
+                    help="run EVERYTHING: subs + passive detectors + URL harvest + "
+                         "CVE + nuclei + dalfox + active injection testing, and "
+                         "write <domain>.{md,json,sarif}")
     rg.add_argument("--no-subs", action="store_true", help="skip sub-domain enumeration")
     rg.add_argument("--nuclei", action="store_true", help="run nuclei (if installed)")
     rg.add_argument("--crawl", action="store_true",
                     help="harvest URLs (gau + katana) and map attack surface")
     rg.add_argument("--dalfox", action="store_true",
                     help="active XSS test discovered params with dalfox (implies --crawl)")
+    rg.add_argument("--active", action="store_true",
+                    help="run native payload-sending detectors (SQLi/SSTI/LFI/"
+                         "open-redirect/SSRF/CRLF/CMDi/NoSQLi) on discovered "
+                         "params — INTRUSIVE; authorized scope only (implies --crawl)")
+    rg.add_argument("--cve", action="store_true",
+                    help="version-aware CVE fingerprinting of live hosts")
     rg.add_argument("--max-hosts", type=int, default=25, help="cap live hosts scanned")
     rg.add_argument("--threads", type=int, default=20)
     rg.add_argument("--rate", type=float, default=0.0, help="global req/s cap (0=unlimited)")
@@ -126,8 +133,10 @@ def main(argv: list[str] | None = None) -> int:
         domain=target,
         enum_subs=not args.no_subs,
         run_nuclei=args.nuclei or args.all,
-        harvest_urls=args.crawl or args.dalfox or args.all,
+        harvest_urls=args.crawl or args.dalfox or args.active or args.all,
         run_dalfox=args.dalfox or args.all,
+        active=args.active or args.all,
+        run_cve=args.cve or args.all,
         max_hosts=args.max_hosts,
         log=lambda m: print(m, file=sys.stderr),
     )

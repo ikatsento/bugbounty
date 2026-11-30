@@ -27,12 +27,13 @@ maintained tools. So this tool keeps native code only for what tools do badly:
 | Native (in this package)        | Delegated to external tools         |
 |---------------------------------|-------------------------------------|
 | **Hard scope enforcement**      | Templated vuln scan → `nuclei`      |
-| Passive subdomain enum          | XSS → `dalfox`                      |
-| DNS + live-host probing         | SQLi → `sqlmap`                     |
+| Passive subdomain enum, DNS, live | XSS → `dalfox`                    |
 | Header posture, FP-hardened CORS| Content discovery → `ffuf`          |
 | Secret extraction (masked)      | Crawl/URLs → `katana`, `gau`        |
 | Sensitive-path exposure (graded)|                                     |
-| Correlation, dedup, reporting   |                                     |
+| **Active, confirm-first probes**: SQLi, SSTI, LFI, open-redirect, SSRF, CRLF, CMDi, NoSQLi | |
+| **Version-aware CVE fingerprint** + CISA KEV | |
+| Param surface map, correlation, dedup, reporting | |
 
 ## Install
 
@@ -80,6 +81,10 @@ bounty-recon example.com --scope scope.example.txt
 
 # Harvest URLs + map attack surface by vuln class, then active XSS test
 bounty-recon example.com --in-scope example.com --dalfox
+
+# Active native injection testing (SQLi/SSTI/LFI/redirect/SSRF/CRLF/CMDi/NoSQLi)
+# + CVE fingerprinting — INTRUSIVE, authorized scope only:
+bounty-recon example.com --in-scope example.com --active --cve
 
 # Inline scope, skip sub-domain enum, add nuclei, write all report formats
 bounty-recon example.com --in-scope example.com --no-subs --nuclei -o report

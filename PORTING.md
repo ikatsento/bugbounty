@@ -34,6 +34,10 @@ Prioritized. Each should land as a `detect/` or `orchestrate/` module emitting
 - URL harvest (gau + katana) → `orchestrate/urls.py`
 - Parameter discovery + vuln-class surface map → `recon/params.py`
 - dalfox wired into the pipeline over discovered parameterized URLs
+- Active confirm-first detectors ported from the v5.x engine → `detect/`:
+  `sqli`, `ssti`, `lfi`, `open_redirect`, `ssrf`, `crlf`, `cmdi`, `nosqli`
+  (shared primitives in `detect/_active.py`), run on the param surface under `--active`
+- Version-aware CVE fingerprinting + CISA KEV → `cve/` (`--cve`)
 
 **High value, low FP (do next):**
 - Content discovery → `orchestrate/ffuf.py` (seed exposures with discovered paths)
