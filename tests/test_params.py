@@ -33,6 +33,35 @@ def test_parameterized_dedups():
     assert all("?" in u for u in out)
 
 
+def test_classify_tokenized_camelcase_and_delimited():
+    assert "redirect" in P.classify_param("returnUrl")
+    assert "redirect" in P.classify_param("redirect_url")
+    assert "idor" in P.classify_param("productId") or "sqli" in P.classify_param("productId")
+    # precise: a token-match must not fire on a substring like 'width' containing 'id'
+    assert "sqli" not in P.classify_param("width")
+
+
+def test_junk_params_not_classified():
+    assert P.classify_param("v") == []
+    assert P.classify_param("utm_source") == []
+
+
+def test_static_assets_and_junk_dropped():
+    urls = [
+        "https://x.com/app.js?v=123",       # static + junk -> drop
+        "https://x.com/style.css?ver=9",    # static -> drop
+        "https://x.com/page?id=5",          # real -> keep
+        "https://x.com/track?utm_source=a", # only junk param -> drop
+    ]
+    out = P.parameterized(urls)
+    assert out == ["https://x.com/page?id=5"]
+
+
+def test_is_static():
+    assert P.is_static("https://x.com/a/b/main.js?v=1")
+    assert not P.is_static("https://x.com/api/users?id=1")
+
+
 def test_surface_map_groups_by_class():
     urls = [
         "https://x.com/s?url=http://e",   # ssrf/redirect

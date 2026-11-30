@@ -8,7 +8,31 @@ map without any active probing.
 
 from __future__ import annotations
 
+import re
 from urllib.parse import parse_qs, urlsplit
+
+# Static assets never carry injectable params worth active testing — filter them
+# out (uro-style) before classifying or feeding dalfox/sqlmap.
+_STATIC_EXT = (
+    ".js", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
+    ".webp", ".bmp", ".woff", ".woff2", ".ttf", ".eot", ".otf", ".mp4", ".webm",
+    ".mp3", ".wav", ".pdf", ".zip", ".gz", ".tar", ".rar", ".7z", ".avif",
+)
+# Cache-buster / tracking params that look injectable but aren't worth testing.
+_JUNK_PARAMS = {"v", "ver", "version", "_", "cb", "cachebuster", "ts", "t",
+                "rand", "nocache", "utm_source", "utm_medium", "utm_campaign",
+                "utm_term", "utm_content", "fbclid", "gclid"}
+
+
+def is_static(url: str) -> bool:
+    path = urlsplit(url).path.lower()
+    return path.endswith(_STATIC_EXT)
+
+
+def _tokens(name: str) -> set[str]:
+    """Split a param name into comparable tokens (camelCase + delimiters)."""
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
+    return {t for t in re.split(r"[^A-Za-z0-9]+", spaced.lower()) if t}
 
 # Parameter-name signals per vuln class (lowercased substring match).
 PARAM_CLASSES: dict[str, list[str]] = {
@@ -46,10 +70,19 @@ def params_of(url: str) -> list[str]:
 
 
 def classify_param(name: str) -> list[str]:
+    """Classify a param by exact name OR any of its tokens (camelCase-aware).
+
+    Token matching catches `redirect_url`, `returnUrl`, `productId`, … while
+    staying precise: it matches whole tokens, so `id` does not match `width`.
+    """
     n = name.lower()
+    if n in _JUNK_PARAMS:
+        return []
+    toks = _tokens(name)
     hits = []
     for cls, names in PARAM_CLASSES.items():
-        if n in names or any(part == n for part in names):
+        signals = set(names)
+        if n in signals or (toks & signals):
             hits.append(cls)
     return hits
 
@@ -63,15 +96,24 @@ def classify_url(url: str) -> dict[str, list[str]]:
     return out
 
 
-def parameterized(urls: list[str]) -> list[str]:
-    """URLs that carry a query string (dedup by path+param-set)."""
+def parameterized(urls: list[str], skip_static: bool = True) -> list[str]:
+    """URLs carrying a testable query string (dedup by path+param-set).
+
+    Static assets and URLs whose only params are cache-busters/tracking are
+    dropped by default — they are never worth active testing.
+    """
     seen: set[tuple] = set()
     out: list[str] = []
     for u in urls:
         ps = urlsplit(u)
         if not ps.query:
             continue
-        key = (ps.netloc, ps.path, tuple(params_of(u)))
+        if skip_static and is_static(u):
+            continue
+        names = params_of(u)
+        if skip_static and not (set(names) - _JUNK_PARAMS):
+            continue                       # only junk params -> skip
+        key = (ps.netloc, ps.path, tuple(names))
         if key in seen:
             continue
         seen.add(key)
