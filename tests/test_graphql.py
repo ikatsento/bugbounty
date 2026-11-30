@@ -52,3 +52,16 @@ def test_graphql_introspection_disabled_info(monkeypatch):
     assert info.detector == "detect.graphql"
     assert info.title == "GraphQL endpoint found (introspection disabled)"
     assert "https://x.com/graphql" in info.evidence
+
+
+def test_graphql_spa_catchall_not_reported(monkeypatch):
+    """A Next.js SPA returns its HTML app-shell (200) for /graphql — must NOT
+    be reported as a GraphQL endpoint (regression: live FP on a real target)."""
+    import bounty_recon.detect.graphql as G
+    spa = b'<!doctype html><html><body>graphql apollo errors</body></html>'
+
+    def fake_get(url, headers=None, follow=True, timeout=None, method="GET", body=None):
+        return 200, {"Content-Type": "text/html; charset=utf-8"}, spa
+
+    monkeypatch.setattr(G, "http_get", fake_get)
+    assert G.run("https://spa.example.com") == []

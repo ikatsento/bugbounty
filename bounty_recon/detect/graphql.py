@@ -34,15 +34,36 @@ def _introspection_enabled(text: str) -> bool:
     return '"__schema"' in text or ('"data"' in text and '"types"' in text)
 
 
+def _is_json_response(headers: dict, body: bytes) -> bool:
+    """True only for a real JSON response — rejects SPA/HTML app-shells that
+    return 200 for any path (the source of the /graphql false positive)."""
+    ct = ""
+    for k, v in (headers or {}).items():
+        if k.lower() == "content-type":
+            ct = (v or "").lower()
+            break
+    if "application/json" in ct or "application/graphql" in ct:
+        return True
+    head = (body[:64].lstrip() if body else b"").lower()
+    if head.startswith(b"<!doctype") or head.startswith(b"<html"):
+        return False
+    return head.startswith(b"{") or head.startswith(b"[")
+
+
 def _looks_like_graphql_error(text: str) -> bool:
-    """Endpoint exists but rejected the query in a GraphQL-specific way."""
+    """A JSON body that rejected the query in a GraphQL-specific way.
+
+    Requires a real GraphQL error envelope — NOT the bare word 'graphql'
+    appearing somewhere (which an Apollo-client SPA bundle contains).
+    """
     low = text.lower()
-    if '"errors"' not in low and "graphql" not in low:
+    if '"errors"' not in low:
         return False
     return (
         "must provide query string" in low
         or "must provide a query" in low
-        or "graphql" in low
+        or "cannot query field" in low
+        or "syntax error" in low
         or '"errors"' in low
     )
 
@@ -60,6 +81,11 @@ def run(target: str, result=None) -> list[Finding]:
                 url, headers=_JSON_HDR, method="POST", body=_INTROSPECT, timeout=10,
             )
         except Exception:
+            continue
+
+        # A real GraphQL endpoint answers with JSON. An SPA catch-all returns
+        # its HTML app-shell at 200 for /graphql — reject that outright.
+        if not _is_json_response(_hdrs, body):
             continue
 
         text = body.decode("utf-8", "replace") if body else ""

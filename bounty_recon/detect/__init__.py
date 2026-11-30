@@ -12,7 +12,7 @@ Version-aware CVE fingerprinting lives in :mod:`bounty_recon.cve`.
 """
 
 from bounty_recon.detect import headers, cors, secrets, exposures
-from bounty_recon.detect import graphql, jwt, access_control
+from bounty_recon.detect import graphql, jwt, access_control, host_header, xxe
 from bounty_recon.detect import (
     sqli, ssti, lfi, open_redirect, ssrf, crlf, cmdi, nosqli,
 )
@@ -31,6 +31,8 @@ HOST_DETECTORS = {
 
 ACTIVE_URL_DETECTORS = {
     "access_control": access_control.run,
+    "host_header": host_header.run,
+    "xxe": xxe.run,
 }
 
 ACTIVE_DETECTORS = {
@@ -51,5 +53,6 @@ __all__ = [
     "PASSIVE_DETECTORS", "HOST_DETECTORS", "ACTIVE_URL_DETECTORS",
     "ACTIVE_DETECTORS", "DETECTORS",
     "headers", "cors", "secrets", "exposures", "graphql", "jwt", "access_control",
+    "host_header", "xxe",
     "sqli", "ssti", "lfi", "open_redirect", "ssrf", "crlf", "cmdi", "nosqli",
 ]

@@ -33,7 +33,7 @@ maintained tools. So this tool keeps native code only for what tools do badly:
 | Sensitive-path exposure (graded)|                                     |
 | **Active, confirm-first probes**: SQLi, SSTI, LFI, open-redirect, SSRF, CRLF, CMDi, NoSQLi | |
 | **403/401 access-control bypass** (path + header tricks) | |
-| GraphQL introspection · JWT weaknesses · sub-domain takeover | |
+| XXE · host-header injection · GraphQL · JWT · sub-domain takeover | |
 | **Content discovery** (native brute; ffuf when present) | |
 | **Version-aware CVE fingerprint** + CISA KEV | |
 | Param surface map, correlation, dedup, reporting | |
@@ -88,6 +88,11 @@ bounty-recon example.com --in-scope example.com --dalfox
 # Active native injection testing (SQLi/SSTI/LFI/redirect/SSRF/CRLF/CMDi/NoSQLi)
 # + CVE fingerprinting — INTRUSIVE, authorized scope only:
 bounty-recon example.com --in-scope example.com --active --cve
+
+# Reach AUTHENTICATED surface: proxy your logged-in browsing through Burp,
+# "Save items" to XML (or paste a URL list), then feed it in:
+bounty-recon -t example.com --all --burp burp_items.xml
+bounty-recon -t example.com --all --urls authed_urls.txt
 
 # Inline scope, skip sub-domain enum, add nuclei, write all report formats
 bounty-recon example.com --in-scope example.com --no-subs --nuclei -o report

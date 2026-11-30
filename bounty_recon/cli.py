@@ -81,6 +81,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="content discovery — brute-force hidden paths/APIs (ffuf or native)")
     rg.add_argument("--sqlmap", action="store_true",
                     help="run sqlmap on SQLi-class candidate URLs (capped; intrusive)")
+    rg.add_argument("--burp", action="append", metavar="FILE",
+                    help="import URLs from a Burp Suite 'Save items' XML export "
+                         "(repeatable) — reaches AUTHENTICATED surface")
+    rg.add_argument("--urls", action="append", metavar="FILE",
+                    help="import URLs from a plain list, one per line (repeatable)")
     rg.add_argument("--max-hosts", type=int, default=25, help="cap live hosts scanned")
     rg.add_argument("--threads", type=int, default=20)
     rg.add_argument("--rate", type=float, default=0.0, help="global req/s cap (0=unlimited)")
@@ -143,6 +148,7 @@ def main(argv: list[str] | None = None) -> int:
         run_cve=args.cve or args.all,
         content=args.content or args.all,
         run_sqlmap=args.sqlmap or args.all,
+        import_files=(args.burp or []) + (args.urls or []),
         max_hosts=args.max_hosts,
         log=lambda m: print(m, file=sys.stderr),
     )

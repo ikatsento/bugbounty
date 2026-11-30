@@ -20,6 +20,7 @@ from bounty_recon.orchestrate.nuclei import run_nuclei
 from bounty_recon.orchestrate.dalfox import run_dalfox
 from bounty_recon.orchestrate.sqlmap import run_sqlmap
 from bounty_recon.orchestrate.ffuf import run_ffuf
+from bounty_recon.orchestrate.burp import import_urls
 from bounty_recon.orchestrate.urls import harvest_urls
 from bounty_recon.recon import (
     check_live,
@@ -44,6 +45,7 @@ class ScanConfig:
     run_cve: bool = False         # version-aware CVE fingerprinting
     content: bool = False         # content discovery (ffuf / native brute)
     run_sqlmap: bool = False      # sqlmap over SQLi-class candidates
+    import_files: list = field(default_factory=list)  # Burp XML / URL-list files
     max_hosts: int = 25
     max_dalfox_urls: int = 150
     max_active_urls: int = 150
@@ -119,8 +121,26 @@ def run_scan(cfg: ScanConfig, sc: _scope.Scope) -> ScanResult:
             _log(cfg, f"    {len(urls)} URL(s), {len(param_urls)} with parameters; "
                       f"surface classes: {', '.join(result.surface) or 'none'}")
 
+        # 3b2. Import authenticated / Burp URLs (the session-gated surface).
+        imported: list[str] = []
+        if cfg.import_files:
+            imported, imeta = import_urls(cfg.import_files)
+            result.tool_runs.append(imeta)
+            if imported:
+                result.endpoints = sorted(set(result.endpoints) | set(imported))
+                ip = parameterized(imported)
+                param_urls = list(dict.fromkeys(param_urls + ip))
+                result.parameters = param_urls
+                for u in imported:
+                    for cls in classify_url(u):
+                        result.surface.setdefault(cls, [])
+                        if u not in result.surface[cls] and len(result.surface[cls]) < 25:
+                            result.surface[cls].append(u)
+            _log(cfg, f"[*] Imported {len(imported)} in-scope URL(s) from "
+                      f"{len(cfg.import_files)} file(s); {len(parameterized(imported))} with params")
+
         # 3c. Content discovery (ffuf / native) — expand surface with hidden paths.
-        probe_urls = list(live_urls)
+        probe_urls = list(dict.fromkeys(live_urls + imported))
         if cfg.content and live_urls:
             _log(cfg, "[*] Content discovery (brute-forcing hidden paths)...")
             discovered: list[str] = []

@@ -42,6 +42,11 @@ Prioritized. Each should land as a `detect/` or `orchestrate/` module emitting
   access-control bypass → `detect/` (host/active-url detectors)
 - Content discovery (ffuf + native fallback) → `orchestrate/ffuf.py` (`--content`)
 - sqlmap over SQLi-class candidates → wired in the pipeline (`--sqlmap`)
+- XXE + host-header injection detectors → `detect/` (active per-URL)
+- Burp / URL-list import → `orchestrate/burp.py` (`--burp` / `--urls`): the
+  bridge to authenticated surface; imported URLs feed the surface + detectors
+- Web-pentest oneliner/payload reference → `docs/ONELINERS.md`
+- Fixed a live GraphQL SPA false positive (require a JSON response, not HTML)
 
 **High value, low FP (do next):**
 - Content discovery → `orchestrate/ffuf.py` (seed exposures with discovered paths)
