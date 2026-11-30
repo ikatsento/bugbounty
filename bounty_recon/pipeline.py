@@ -1,0 +1,89 @@
+"""Scan orchestration: scope -> recon -> detect -> tool orchestration -> report."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Callable
+
+from bounty_recon import scope as _scope
+from bounty_recon.core.http import close_client
+from bounty_recon.core.models import ScanResult
+from bounty_recon.detect import DETECTORS
+from bounty_recon.orchestrate.nuclei import run_nuclei
+from bounty_recon.recon import check_live, enum_subdomains, resolve_dns
+
+
+@dataclass
+class ScanConfig:
+    domain: str
+    enum_subs: bool = True
+    run_detectors: bool = True
+    run_nuclei: bool = False
+    max_hosts: int = 25
+    log: Callable[[str], None] = field(default=print)
+
+
+def _log(cfg: ScanConfig, msg: str) -> None:
+    if cfg.log:
+        cfg.log(msg)
+
+
+def run_scan(cfg: ScanConfig, sc: _scope.Scope) -> ScanResult:
+    """Execute a full scan under an explicit, non-empty scope."""
+    if sc.is_empty:
+        raise _scope.ScopeError("refusing to scan with an empty scope")
+    _scope.set_active(sc)
+
+    result = ScanResult(target=cfg.domain, scope_source=sc.source)
+    try:
+        # 1. Subdomain enumeration (passive), filtered to in-scope only.
+        if cfg.enum_subs:
+            _log(cfg, "[*] Enumerating sub-domains (passive sources)...")
+            subs = enum_subdomains(cfg.domain)
+            result.subdomains = [s for s in subs if sc.allows(s)]
+            dropped = len(subs) - len(result.subdomains)
+            _log(cfg, f"    {len(result.subdomains)} in scope"
+                      + (f" ({dropped} dropped as out-of-scope)" if dropped else ""))
+        else:
+            result.subdomains = [cfg.domain] if sc.allows(cfg.domain) else []
+
+        # 2. DNS resolution.
+        if result.subdomains:
+            result.dns_records = resolve_dns(result.subdomains)
+
+        # 3. Live-host probing.
+        _log(cfg, "[*] Probing for live hosts...")
+        candidates = result.subdomains or [cfg.domain]
+        live = check_live(candidates)
+        result.live_hosts = live[: cfg.max_hosts]
+        _log(cfg, f"    {len(result.live_hosts)} live host(s)")
+
+        live_urls = [h["url"] for h in result.live_hosts]
+
+        # 4. Native detectors (header posture, CORS).
+        if cfg.run_detectors and live_urls:
+            _log(cfg, "[*] Running native detectors...")
+            for name, fn in DETECTORS.items():
+                for url in live_urls:
+                    try:
+                        for f in fn(url, result):
+                            result.add(f)
+                    except _scope.ScopeError:
+                        raise
+                    except Exception:
+                        pass
+
+        # 5. Orchestrated tooling (nuclei).
+        if cfg.run_nuclei and live_urls:
+            _log(cfg, "[*] Running nuclei...")
+            findings, meta = run_nuclei(live_urls)
+            result.tool_runs.append(meta)
+            for f in findings:
+                result.add(f)
+            _log(cfg, f"    nuclei: {meta.get('reason') or f'{len(findings)} finding(s)'}")
+    finally:
+        close_client()
+        _scope.set_active(None)
+
+    result.summary = {"counts": result.counts()}
+    return result

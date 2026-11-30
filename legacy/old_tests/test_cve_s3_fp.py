@@ -32,7 +32,9 @@ def test_cve_fp_308_path_echo_is_suppressed(monkeypatch):
         return (308, {"location": url.rstrip("/") + "/"}, path.encode())
     _patch_http_get(monkeypatch, responder)
     findings = b.check_cve_fingerprints("https://cody.fluttercee.com")
-    assert [f for f in findings if f["category"] == "cve-fingerprint"] == []
+    cve_family = {"cve-confirmed", "cve-cleared", "cve-lead", "cve-fingerprint",
+                  "exposure", "exposed-panel", "exposed-mgmt-endpoint"}
+    assert [f for f in findings if f.get("category") in cve_family] == []
 
 
 def test_cve_fp_real_200_product_still_detected(monkeypatch):

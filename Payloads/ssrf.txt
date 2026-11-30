@@ -1,5 +1,9 @@
 # SSRF Payloads
 # Cloud metadata, internal service probing, protocol smuggling
+# Sources (verified, maintained): PortSwigger SSRF (https://portswigger.net/web-security/ssrf) ·
+#   PayloadsAllTheThings/SSRF (https://swisskyrepo.github.io/PayloadsAllTheThings/Server%20Side%20Request%20Forgery) ·
+#   assetnote/blind-ssrf-chains. Tools: SSRFmap (swisskyrepo), Gopherus (tarunkant) → gopher:// to RCE,
+#   interactsh-client for OOB. Workflow: find param → OOB-confirm → hit metadata → pivot. See exploit_chains/.
 
 # ── Cloud metadata endpoints ──────────────────────────────────────────────────
 # AWS IMDSv1 (no token required — legacy)

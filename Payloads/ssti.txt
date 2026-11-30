@@ -1,6 +1,10 @@
 # SSTI Payloads
 # Detection → Exploitation per engine
 # SAFE canaries: {{7*7}} should return 49 if vulnerable
+# Sources (verified, maintained): PortSwigger SSTI (https://portswigger.net/web-security/server-side-template-injection) ·
+#   PayloadsAllTheThings/SSTI (https://swisskyrepo.github.io/PayloadsAllTheThings/Server%20Side%20Template%20Injection) ·
+#   James Kettle "Server-Side Template Injection" paper. Tools: SSTImap (vladko312, tplmap successor), tplmap (epinna).
+#   Use a polyglot/arithmetic canary first to ID the engine, THEN the engine-specific RCE below.
 
 # ── Detection canaries (safe) ────────────────────────────────────────────────
 {{7*7}}

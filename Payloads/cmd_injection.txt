@@ -1,5 +1,9 @@
 # Command Injection Payloads
 # Classic + chaining + WAF bypass + blind OOB
+# Sources (verified, maintained): PortSwigger OS Command Injection (https://portswigger.net/web-security/os-command-injection) ·
+#   PayloadsAllTheThings/Command Injection (https://swisskyrepo.github.io/PayloadsAllTheThings/Command%20Injection) ·
+#   HackTricks. Tool: commix (commixproject) for automated detect/exploit. Blind? use a time delay (sleep)
+#   or an interactsh OOB callback (nslookup/curl to your OOB host) — a returned hit is the proof.
 
 # ── Basic injection operators ─────────────────────────────────────────────────
 ; id

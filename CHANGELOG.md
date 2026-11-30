@@ -1,5 +1,233 @@
 # Changelog
 
+## 6.0.0 — modular rebuild + hard scope enforcement (2026-12-01)
+
+Full rebuild of the v5.x single-file monolith (`bounty_recon.py`, ~7,700 lines)
+into a modular, tested Python package. The old file is preserved under `legacy/`
+and in git history; see `PORTING.md` for what has been migrated.
+
+**New**
+- **Hard scope enforcement** (`scope.py`) — default-deny; every outbound request
+  routes through a single scope guard, so out-of-scope targets are impossible,
+  including targets handed to orchestrated tools. A non-empty scope is required,
+  or `-t TARGET` auto-scopes to exactly that target.
+- Modular package: `core/` (models, scope-gated HTTP, secret patterns),
+  `recon/` (subdomains, dns, live), `detect/` (headers, FP-hardened CORS,
+  masked secret extraction, graded sensitive-path exposure), `orchestrate/`
+  (nuclei, dalfox, sqlmap), `report/` (dedup, Markdown/JSON/SARIF).
+- Typed `Finding` with a `confidence` field (confirmed/firm/tentative) to keep
+  signals out of reports.
+- One-touch `bounty-recon -t TARGET --all` and `--check-tools` tool audit.
+- 37-test suite; CI installs the package and smoke-tests the CLI.
+
+**Removed**
+- The monolithic `bounty_recon.py` module (moved to `legacy/`).
+- Hand-rolled deep-injection probes in favour of orchestrating maintained tools.
+- Dead `nuclei.txt`; `pytest.ini` folded into `pyproject.toml`.
+
+---
+
+## 5.10.0 — cross-model adversarial triage + pip-installable (2026)
+
+The "prove, don't dispatch" gate, applied to AI triage: a **second, different model**
+now re-judges every CONFIRMED High/Critical finding and actively tries to *disprove*
+it — the pattern that separates serious offensive frameworks from single-pass LLM
+noise. Shared-failure-mode risk drops because the verifier is a genuinely different
+model than the triager.
+
+Added
+- **Cross-model adversarial verification** (`ai_second_opinion` + `ai_adversarial_verify`).
+  After `--ai-triage` confirms a High/Critical finding, a *different* model
+  (different provider preferred; else a different model on the same provider) re-judges
+  it with an adversarial system prompt whose only job is to break it (false positive /
+  out of scope / unreproducible / over-rated). Verdicts:
+  - **UPHELD** → stays CONFIRMED, badged "✅ cross-model verified" in the report.
+  - **OVERRATED** → stays CONFIRMED, severity corrected to what the evidence proves.
+  - **FALSE_POSITIVE** → flipped to **DISPUTED** and moved to a new report section
+    ("two models disagree — verify by hand"), so it is never auto-submitted but also
+    never silently dropped.
+  Mechanical gate first: only CONFIRMED High/Critical reach the second model — never
+  rejected or low-severity noise. On by default when a second model is available;
+  `--no-ai-verify` disables it; it degrades silently (no second model → no verify).
+- **`--no-ai-verify`** flag; `ANTHROPIC_VERIFY_MODEL` env override for the verifier.
+- **`pyproject.toml`** — `pip install -e .` puts `bounty-recon` on PATH; version is
+  single-sourced from the `VERSION` constant. Optional extras: `[ai]`, `[crawl]`, `[dev]`.
+- 8 new tests (`tests/test_ai_verify.py`) covering model selection and all three verdicts.
+
+Removed / cleaned
+- Deleted the retired `Gopherus/` and `NoSQLMap/` local tool clones (Python-2,
+  replaced long ago by native `make_gopher_payload()` / `deep_nosqli_param()`; zero
+  code references remained). `.gitignore` now also covers `*.sarif` and build artifacts.
+
+## 5.9.0 — `--auto-manual`: execute the playbook, don't just print it (2026)
+
+The `--manual` flag emitted a by-hand bash checklist. `--auto-manual` now *runs*
+that checklist and confirms what it finds — no UNCONFIRMED noise.
+
+Added
+- **`--auto-manual`** — fans the playbook out across the WHOLE discovered surface
+  (every endpoint + mined param, not the `scan_urls[:3]` cap) and self-confirms:
+  the 403→bypass walk over every 401/403 endpoint, reflection/open-redirect/CORS/
+  SSTI probes (which prove themselves by echo), and blind SQLi/SSRF/XXE/RCE routed
+  through the managed interactsh session so the end-of-scan poll promotes them to
+  CONFIRMED or drops them. Included automatically by `--full`/`--everything`/`--redteam`.
+- **Account-bound probes** (your own test accounts only), each proven not asserted:
+  - **`--auth-a` / `--auth-b`** — cross-account IDOR/BOLA. An object id is listed
+    under account B's own token, then read back byte-for-byte by account A (and by
+    no credentials at all). An API that ignores the path id and returns the caller's
+    own record can therefore never false-positive. Credential string is auto-detected
+    (bearer token, `Cookie: …`, or `Header: value`).
+  - **`--auth-a-pre-mfa`** — MFA/step-up skip. A token captured after password but
+    before the 2nd factor that still reaches post-auth data proves the factor is not
+    enforced server-side.
+  - **`--reset-email`** — password-reset host-header injection, OOB-confirmed (needs
+    an interactsh session; no session or no email → no probe, so no unprovable lead).
+- **Auto-login — no token pasting.** `--creds-a user:pass` / `--creds-b` (+ optional
+  `--login-url`, `--login-api`) make the tool log in and capture the session itself
+  (Set-Cookie or a JSON `access_token`/`jwt`), then VERIFY it actually reads
+  authenticated data before any probe uses it — a dead login is reported, never
+  silently turned into a false "not vulnerable". `--login-browser` drives a real
+  headless browser (Playwright) for SPA/JS logins and captures the **pre-2FA**
+  session automatically, but only when an OTP/MFA field truly appears (keeps the
+  MFA-skip finding honest). `--reset-email` defaults to account A's username when
+  it is an address. Handles NextAuth (`/api/auth/csrf` + credentials callback),
+  generic JSON and form logins, with CSRF auto-detection.
+- Tests: `tests/test_auto_manual.py` — credential parsing, the body-match guard, both
+  the vulnerable (CONFIRMED) and correctly-scoped (zero findings) IDOR paths, plus the
+  login flow (cookie/token capture, MFA detection, and the guarantee that an
+  unverified session is never adopted).
+
+## 5.6.1 — one-command maximal run: `--everything` / `--all` (2026)
+
+Added
+- **`--everything` (alias `--all`)** — a single flag for "run literally everything":
+  expands to `--profile aggressive` (= `--full` + `--active`) + `--all-hosts` +
+  `--ports top1000` + `--cvemap` + `--cve-feed` + HTML/JSON/SARIF output. Prints a
+  reminder to pass `--ssrf-callback <interactsh>` so the active blind probes have an
+  OOB listener. Authorised targets only. Closes the gap that `--full` alone does not
+  enable `--active`, `--all-hosts` or `--cvemap`.
+
+## 5.6.0 — native gopher + NoSQLi logic (retire the Python-2 tools) (2026)
+
+Gopherus and NoSQLMap are abandoned Python-2 tools that won't run on modern Python
+(3.15). Rather than depend on them, their capability is now built into the script.
+
+Added
+- **Native gopher payload generator** (`make_gopher_payload()` + `--gopher`) — the
+  Gopherus replacement, pure Python 3. `--gopher redis-rev --gopher-rhost H
+  --gopher-rport P` prints a ready `gopher://` SSRF→RCE payload (also redis/memcached/
+  smtp/zabbix). Binary-framed fastcgi/mysql defer to SSRFmap with the exact command.
+  Redis cron payload uses real newline bytes (`%0A`) so the written crontab fires.
+- **Native NoSQLi payloads** — `Payloads/nosqli.txt` (operator-injection auth bypass,
+  blind `$regex` extraction, `$where` JS/time-based). Detection already lives in
+  `deep_nosqli_param()` (`--deep`).
+
+Changed
+- Retired **Gopherus** and **NoSQLMap** from the tool catalogue and `CLONE_TOOLS`
+  (replaced by the native logic above).
+- Remaining clone-tool install hints use `python3 -m pip … --break-system-packages`
+  (the bare `pip` command doesn't exist on a Homebrew Python).
+- `-t/--target` is now optional so `--gopher` can run standalone; a scan with no
+  target still errors cleanly (exit 2).
+
+Tests: +7 (gopher generator incl. real-newline check; retired-tools guard). 115 pass.
+
+## 5.5.1 — detect git-clone tools as installed (no more "optional not installed") (2026)
+
+Fixed
+- The 7 clone-based tools (SSRFmap, SSTImap, tplmap, commix, lfimap, NoSQLMap,
+  Gopherus) ran as `python3 <dir>/<entry>.py`, so even after cloning them the audit
+  still listed them "optional not installed". New `CLONE_TOOLS` map + `clone_tool_path()`
+  locate the checkout (repo dir, cwd, `~`, `~/tools`, `~/opt`, `~/src`, `~/go/src`,
+  `/opt`, case-insensitive) and mark the tool installed, rewriting its one-liner to
+  the real path. A present checkout now shows `✓`, not `○`.
+- `pytest.ini` scopes collection to `tests/` (and `norecursedirs` the tool
+  checkouts) so a cloned tool's own test suite can't break `pytest`.
+- `.gitignore` excludes the tool checkouts so they aren't committed into this repo.
+
+## 5.5.0 — robust tool detection + verified cross-class tooling & payload sourcing (2026)
+
+Follow-up to 5.4.0 addressing two requests: the tool audit kept flagging tools as
+"missing" that were actually installed, and the payload/tool coverage should cite
+the real, maintained public sources per class (not just XSS).
+
+Fixed
+- **Tool audit false "missing".** Go tools live in `~/go/bin`, pipx in
+  `~/.local/bin`, brew in its prefix — none guaranteed on a subprocess PATH, so
+  `shutil.which` reported installed tools (dnsx, gf, naabu, waybackurls,
+  interactsh-client, …) as missing. New `tool_path()` resolves via PATH **and** the
+  standard install dirs (`$GOBIN`/`$GOPATH/bin`, `~/go/bin`, `~/.local/bin`,
+  `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`). `check_external_tools`,
+  `run_nuclei` and `run_cvemap` all use it, so the audit stops nagging about tools
+  you already have.
+
+Added
+- **Verified per-class exploit tooling** in `EXTERNAL_TOOLS`: SSRFmap + Gopherus
+  (SSRF→RCE), SSTImap + tplmap (SSTI), commix (OS command injection), lfimap (LFI),
+  NoSQLMap (NoSQL) — each with its real repo + a target-wired one-liner.
+- **Attributed payload sourcing** for every major class. `Payloads/{ssrf,sqli,ssti,
+  lfi,cmd_injection}.txt` now head with the canonical maintained references
+  (PortSwigger cheat sheets, PayloadsAllTheThings, James Kettle SSTI paper, SecLists)
+  and name the right tool + OOB-confirmation discipline — matching the XSS treatment.
+
+## 5.4.0 — version-aware CVE verification (kills fingerprint false positives) + port scan, auto-chaining, new exploit modules (2026)
+
+Addressed the core complaint that the scanner reported **wrong CVE info** — it
+flagged a product's login page and claimed the CVE without ever checking the
+running version against the vulnerable range. It now verifies the version before
+claiming, and honestly downgrades everything it can't prove.
+
+Fixed (the accuracy fix)
+- **No more blind CVE over-claims.** `CVE_CHECKS` fingerprints used to emit a
+  Critical CVE from a path + banner keyword match alone, ignoring the version
+  range written in their own `detail` text. Every versioned entry now carries a
+  structured `ranges` policy and the verdict is decided by the running version:
+  - version read **and in range** → `cve-confirmed`, original severity, with the
+    confirmed version string as evidence;
+  - version read **and not in range** → `cve-cleared` (Info) "likely patched —
+    no finding claimed" (shown so you can see it was checked);
+  - version **not readable** (common on hardened targets) → **downgraded to a
+    `Low` `cve-lead`** "verify the version before claiming" — never a Critical.
+- Exposure-style entries (phpMyAdmin, Spring Actuator, WordPress user-enum) are
+  unaffected — they were already honest "panel exposed" findings.
+
+Added
+- **Version engine** — `parse_version()` / `version_in_range()` (prefers
+  `packaging` when present, stdlib tuple fallback) and high-precision per-product
+  `PRODUCT_VERSION_EXTRACTORS` (Jenkins `X-Jenkins` header, Grafana `/api/health`,
+  Confluence footer). Only reliable unauthenticated sources are used, so a version
+  hit is trustworthy; everything else degrades to a lead.
+- **CISA KEV cross-check** — `fetch_kev_catalog()` pulls the authoritative
+  Known-Exploited-Vulnerabilities feed (cached under `<out-dir>/.cache/kev.json`,
+  offline-safe) and tags actively-exploited findings `🔥KEV`. `--no-kev` skips it.
+- **In-process port scan (`--ports top100|top1000|<csv>`)** — asyncio TCP
+  connect-scan + banner grab, no nmap/raw sockets. Management/DB ports become
+  Medium `open-port` findings; banners feed the tech fingerprint. On in `safe`/
+  `aggressive`/`full`/`redteam`.
+- **Auto-chaining engine** — `exploit_chains/chains.json` + `build_attack_chains()`
+  assemble an "🔗 Attack Chains" report section from the findings actually present
+  (SSRF→cloud→RCE, XSS→ATO, secrets→access, open-redirect→OAuth, LFI→log-poison,
+  subdomain-takeover→phishing, CORS→creds, cache-poison→XSS, IDOR, Actuator→RCE,
+  confirmed-CVE, open-port pivot).
+- **New exploit modules** in deep injection — serialized-object (deserialization)
+  blob detection across Java/.NET/PHP/Ruby/Python/Node with the right gadget tool,
+  and header-based SQLi on dynamic endpoints.
+- **`cvemap` enrichment (`--cvemap`)** — optional ProjectDiscovery CLI keyed to
+  detected product+version; labelled LEAD (keyword match, not a version proof).
+- **New payload libraries** — `Payloads/{xxe,crlf,open_redirect,deserialization,
+  prototype_pollution,graphql,ldap_xpath}.txt`.
+- **Fresh KEV-listed CVE fingerprints** (all version-ranged from day one): Palo
+  Alto GlobalProtect CVE-2024-3400, Cisco IOS XE CVE-2023-20198, ownCloud
+  CVE-2023-49103, Fortra GoAnywhere CVE-2024-0204, VMware vCenter CVE-2023-34048.
+- **CI** — `.github/workflows/tests.yml` runs pytest on push/PR across Python 3.9–3.12.
+
+Changed
+- The two placeholder "0-Day" entries (N-Central, IBM Novalink) are now honest
+  `exposed-mgmt-endpoint` findings instead of fake CVE ids.
+- `--cve` loads the KEV catalogue once and cross-checks every CVE finding.
+- Tests: +28 (version compare/verdicts, chains, port scan, KEV, payloads, deser).
+  **98 pass.**
+
 ## 5.3.0 — deep coverage: every subdomain, every folder, exposed creds (2026)
 
 Addressed the core complaint that the scanner wasn't checking the whole site

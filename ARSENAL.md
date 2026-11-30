@@ -283,6 +283,7 @@ chains into ATO. Build the chain, then report it.
 - **OOB-or-it-didn't-happen:** every blind bug (SQLi/XSS/SSRF/RCE/XXE) must fire a Burp Collaborator / interactsh callback before you believe it. A SQL-error string in a 500 can be an unrelated log.
 - **Unique markers, never generic words:** search responses for a random token, not `javascript`/`admin` (those lie via keyword overlap).
 - **Timing oracles need n≥10 interleaved trials + Welch t>3** — a single 129 ms delta is noise.
+- **CVE = product + version + range, never product alone.** A detected login page proves the *product*, not the *version*. Confirm the running version is inside the CVE's vulnerable range (vendor advisory / **CISA KEV**) before claiming. The scanner enforces this: `--cve` reports `cve-confirmed` only when the version is read and in range, `cve-cleared` when patched, and a `Low` lead when the version can't be read — mirror that discipline by hand. KEV: <https://www.cisa.gov/known-exploited-vulnerabilities-catalog>. Enrich with `cvemap -product <p> -kev -j`.
 
 ---
 

@@ -1,5 +1,9 @@
 # LFI / Path Traversal Payloads
 # Classic traversal + PHP wrappers + log poisoning prep
+# Sources (verified, maintained): PortSwigger Path Traversal (https://portswigger.net/web-security/file-path-traversal) ·
+#   PayloadsAllTheThings/File Inclusion (https://swisskyrepo.github.io/PayloadsAllTheThings/File%20Inclusion) ·
+#   SecLists LFI-Jhaddix / Fuzzing lists. Tools: lfimap (hansmach1ne) for wrappers+log-poison, ffuf + SecLists
+#   for traversal fuzzing. Escalate LFI→RCE via log poisoning / php://filter chain / PHP session files.
 
 # ── Basic traversal ───────────────────────────────────────────────────────────
 ../etc/passwd

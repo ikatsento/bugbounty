@@ -1,0 +1,13 @@
+# Example scope file for bounty-recon.
+# Copy to scope.txt and edit for your authorized program.
+# One rule per line. '#' starts a comment. Exclusions (!) always win.
+
+# --- includes ---
+example.com                 # apex + all sub-domains
+# *.api.example.com         # sub-domains of api.example.com only (not the apex)
+# 203.0.113.0/24            # an authorized IP range (CIDR)
+# https://example.com/app/* # only this URL path prefix
+
+# --- exclusions (take precedence) ---
+# !admin.example.com        # never touch this host
+# !staging.example.com

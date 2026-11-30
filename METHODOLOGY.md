@@ -26,6 +26,13 @@ own coverage honest. This page maps the phases and the scanner's modules to
 | 4 | Exploitation | Exploitation | Exploitation | manual + `--profile aggressive` |
 | 5 | Report | Reporting | Post-Testing | Markdown / HTML / `report_templates/` |
 
+> **Version-confirmation gate (v5.4).** In Phase 3 a CVE is only asserted after the
+> running version is read and matched against the vulnerable range; otherwise the
+> scanner emits a `Low` *lead* and defers to the operator. A fingerprint proves the
+> product, never the version — confirm against the vendor advisory / **CISA KEV**
+> before you report. The **Attack Chains** section of the report assembles Phase 4
+> exploitation hypotheses from the findings actually present.
+
 ---
 
 ## Phase 2 — Reconnaissance → MITRE ATT&CK (TA0043)
@@ -63,7 +70,10 @@ This is the exact table the scanner uses to tag findings.
 | Open redirect | T1190 | A01 Broken Access Control | WSTG-CLNT-04 |
 | CORS | T1190 | A05 Security Misconfig | WSTG-CLNT-07 |
 | Missing headers | — | A05 Security Misconfig | WSTG-CONF-01 |
-| CVE fingerprint | T1595.002 Vulnerability Scanning | A06 Vulnerable Components | WSTG-INFO-09 |
+| CVE confirmed (version-verified) | T1595.002 Vulnerability Scanning | A06 Vulnerable Components | WSTG-INFO-09 |
+| CVE lead (version unconfirmed) | T1595.002 Vulnerability Scanning | A06 Vulnerable Components | WSTG-INFO-09 |
+| Open port / exposed service | T1595.001 Scanning IP Blocks | A05 Security Misconfig | WSTG-INFO-06 |
+| Deserialization | T1190 Exploit Public-Facing App | A08 Software & Data Integrity | WSTG-INPV-11 |
 | Outdated JS lib | T1595.002 | A06 Vulnerable Components | WSTG-INFO-09 |
 | Cache poisoning | T1190 | A05 Security Misconfig | WSTG-INPV-19 |
 | GraphQL | T1190 | API8:2023 Security Misconfig | WSTG-APIT-01 |

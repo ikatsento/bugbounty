@@ -9,6 +9,9 @@ nuclei_output.jsonl
 # Python
 __pycache__/
 *.py[cod]
+*.egg-info/
+build/
+dist/
 .venv/
 venv/
 env/
@@ -20,7 +23,11 @@ env/
 .env.*
 *.key
 *.pem
-secrets.*
+# local credential dumps at repo root only — NOT our package source modules
+/secrets.json
+/secrets.yaml
+/secrets.yml
+/secrets.txt
 
 # OS
 .DS_Store
@@ -30,5 +37,18 @@ Thumbs.db
 *_20[0-9][0-9][0-9][0-9][0-9][0-9]_*.md
 *_20[0-9][0-9][0-9][0-9][0-9][0-9]_*.json
 *_20[0-9][0-9][0-9][0-9][0-9][0-9]_*.html
+*_20[0-9][0-9][0-9][0-9][0-9][0-9]_*.sarif
+*.sarif
 *.patch
 poc/
+
+# Third-party tool checkouts (auto-detected by --tools if cloned here; not vendored)
+/NoSQLMap/
+/SSRFmap/
+/Gopherus/
+/SSTImap/
+/tplmap/
+/commix/
+/lfimap/
+/sqlmap/
+/ghauri/

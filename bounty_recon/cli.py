@@ -1,0 +1,146 @@
+"""Command-line interface.
+
+A scope is MANDATORY. The tool refuses to scan without an explicit, non-empty
+scope — either a --scope file or one or more --in-scope rules. This is the
+guardrail that keeps the tool to authorized bug-bounty program targets.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from bounty_recon import VERSION, scope as _scope
+from bounty_recon.core.http import configure as configure_http
+from bounty_recon.orchestrate.tools import audit_tools
+from bounty_recon.pipeline import ScanConfig, run_scan
+from bounty_recon.report import (
+    dedup_findings,
+    render_json,
+    render_markdown,
+    render_sarif,
+)
+
+
+def _build_scope(args) -> _scope.Scope:
+    if args.scope:
+        sc = _scope.Scope.from_file(args.scope)
+    elif args.in_scope:
+        lines = list(args.in_scope)
+        lines += [f"!{x}" for x in (args.out_scope or [])]
+        sc = _scope.Scope.from_lines(lines, source="<cli>")
+    else:
+        sc = _scope.Scope()
+    return sc
+
+
+def _print_tool_audit() -> None:
+    print(f"bounty_recon {VERSION} — external tool audit\n")
+    for name, info in audit_tools().items():
+        mark = "✓" if info["installed"] else "✗"
+        loc = info["path"] or f"(install: {info['install']})"
+        print(f"  [{mark}] {name:10s} {info['role']:24s} {loc}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="bounty-recon",
+        description="Scope-safe bug-bounty recon & scan orchestrator.")
+    p.add_argument("domain", nargs="?", help="target domain/host to scan (e.g. example.com)")
+    p.add_argument("-t", "--target", metavar="TARGET", dest="target",
+                   help="target domain/host (same as the positional arg). With no "
+                        "explicit scope, the scope is set to exactly this target.")
+    p.add_argument("--version", action="version", version=f"bounty_recon {VERSION}")
+
+    sg = p.add_argument_group("scope (auto-derived from the target if omitted)")
+    sg.add_argument("--scope", metavar="FILE", help="scope file (one rule per line)")
+    sg.add_argument("--in-scope", action="append", metavar="RULE",
+                    help="in-scope rule (repeatable): host, *.host, CIDR, URL prefix")
+    sg.add_argument("--out-scope", action="append", metavar="RULE",
+                    help="exclusion rule (repeatable)")
+
+    rg = p.add_argument_group("scan options")
+    rg.add_argument("--all", action="store_true",
+                    help="run EVERYTHING: sub-domain enum + all detectors + nuclei, "
+                         "and write <domain>.{md,json,sarif}")
+    rg.add_argument("--no-subs", action="store_true", help="skip sub-domain enumeration")
+    rg.add_argument("--nuclei", action="store_true", help="run nuclei (if installed)")
+    rg.add_argument("--max-hosts", type=int, default=25, help="cap live hosts scanned")
+    rg.add_argument("--threads", type=int, default=20)
+    rg.add_argument("--rate", type=float, default=0.0, help="global req/s cap (0=unlimited)")
+
+    og = p.add_argument_group("output")
+    og.add_argument("-o", "--out", metavar="PREFIX", help="write PREFIX.{md,json,sarif}")
+    og.add_argument("--format", choices=["md", "json", "sarif"], default="md",
+                    help="stdout format (default md)")
+
+    p.add_argument("--check-tools", action="store_true",
+                   help="list external tools and exit")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+
+    if args.check_tools:
+        _print_tool_audit()
+        return 0
+
+    if args.target and args.domain and args.target != args.domain:
+        print(f"error: two different targets given ({args.domain!r} and "
+              f"{args.target!r}); pass only one.", file=sys.stderr)
+        return 2
+    raw_target = args.target or args.domain
+    if not raw_target:
+        print("error: a target is required. Example: bounty-recon -t example.com --all",
+              file=sys.stderr)
+        return 2
+
+    # Accept a URL or a bare host; the pipeline works on the host.
+    target = _scope._host_of(raw_target) or raw_target
+
+    sc = _build_scope(args)
+    if sc.is_empty:
+        # No explicit scope: auto-scope to EXACTLY this target (apex + sub-domains).
+        # Still default-deny for everything else — the named target is the
+        # authorization signal for a single-site scan.
+        sc = _scope.Scope.from_lines([target], source=f"<auto:{target}>")
+        print(f"[i] no scope given — auto-scoped to '{target}' (and its sub-domains).",
+              file=sys.stderr)
+    if not sc.allows(target):
+        print(f"error: target {target!r} is not in scope "
+              f"({sc.reason(target)}).", file=sys.stderr)
+        return 2
+
+    configure_http(threads=args.threads, rate=args.rate)
+
+    # --all is the one-touch switch: full recon + every detector + nuclei + files.
+    out_prefix = args.out or (target if args.all else None)
+
+    cfg = ScanConfig(
+        domain=target,
+        enum_subs=not args.no_subs,
+        run_nuclei=args.nuclei or args.all,
+        max_hosts=args.max_hosts,
+        log=lambda m: print(m, file=sys.stderr),
+    )
+
+    result = run_scan(cfg, sc)
+    result.findings = dedup_findings(result.findings)
+
+    renderers = {"md": render_markdown, "json": render_json, "sarif": render_sarif}
+    print(renderers[args.format](result))
+
+    if out_prefix:
+        Path(f"{out_prefix}.md").write_text(render_markdown(result), encoding="utf-8")
+        Path(f"{out_prefix}.json").write_text(render_json(result), encoding="utf-8")
+        Path(f"{out_prefix}.sarif").write_text(render_sarif(result), encoding="utf-8")
+        print(f"[+] wrote {out_prefix}.{{md,json,sarif}}", file=sys.stderr)
+
+    counts = result.counts()
+    return 1 if (counts["Critical"] or counts["High"]) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

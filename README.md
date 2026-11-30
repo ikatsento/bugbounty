@@ -1,266 +1,120 @@
-# 🕵️ Bug Bounty Toolkit
+# bounty_recon
 
-**One script: Recon · Scanning · AI-Assisted Triage · Reporting — plus a payload/checklist library.**
+**Scope-safe bug-bounty recon & scan orchestrator.**
 
-> ## ⚠️ AUTHORIZED USE ONLY — READ FIRST
->
-> **Use this tool ONLY against:**
-> - targets explicitly listed in a bug bounty program's **scope list**, or
-> - a **home lab / machine you own**, or
-> - a system for which you hold **written permission** to test.
->
-> **Do NOT use it on anything else.** It sends active injection and bypass
-> traffic (SQLi, LFI, command-injection, SSRF, 403-bypass probes). Running it
-> against systems you are not authorized to test is **illegal** and can get you
-> banned, sued, or prosecuted. If you are unsure whether a target is in scope,
-> **assume it is not** and do not scan it. Keep intrusive probes off with
-> `--profile passive`; `--deep`/`--active`/`--redteam` are for in-scope targets only.
->
-> You are solely responsible for how you use this software.
+A thin, well-tested orchestration layer for authorized bug-bounty work. It is
+deliberately *not* a 7,700-line monolith: it does fast native recon, delegates
+deep scanning to best-in-class tools, and — above all — **refuses to touch any
+target outside an explicit, authorized scope.**
 
----
+```
+scope gate ──► recon ──► native detectors ──► tool orchestration ──► report
+ (default-deny)  (subs/DNS/live)  (headers, CORS)   (nuclei, …)      (md/json/sarif)
+```
 
-## Quick Start
+> ⚠️ **Authorized use only.** This tool is for targets you are explicitly
+> permitted to test — your own systems or an in-scope bug-bounty program.
+> Scanning systems without authorization is illegal in most jurisdictions.
+> The tool enforces this by refusing to run without a non-empty scope.
+
+## Why it's built this way
+
+Twenty years of bug-bounty write-ups don't compress into one script — they
+become *detection logic and methodology*. The proven parts already live in
+maintained tools. So this tool keeps native code only for what tools do badly:
+
+| Native (in this package)        | Delegated to external tools         |
+|---------------------------------|-------------------------------------|
+| **Hard scope enforcement**      | Templated vuln scan → `nuclei`      |
+| Passive subdomain enum          | XSS → `dalfox`                      |
+| DNS + live-host probing         | SQLi → `sqlmap`                     |
+| Header posture, FP-hardened CORS| Content discovery → `ffuf`          |
+| Secret extraction (masked)      | Crawl/URLs → `katana`, `gau`        |
+| Sensitive-path exposure (graded)|                                     |
+| Correlation, dedup, reporting   |                                     |
+
+## Install
 
 ```bash
-# Install
-pip install -r requirements.txt
-# (optional) browser crawl:  playwright install chromium
-
-# Read-only recon (safe default)
-python3 bounty_recon.py -t target.com --profile passive --out-dir ./reports
-
-# Safe non-destructive probes (headers, CORS, cache, open-redirect, nuclei)
-python3 bounty_recon.py -t target.com --profile safe --html --out-dir ./reports
-
-# Everything, including active injection + OOB probes (authorised targets only)
-python3 bounty_recon.py -t target.com --profile aggressive \
-    --ssrf-callback https://your.interactsh.com --html --json
-
-# Pick individual modules
-python3 bounty_recon.py -t target.com --js --graphql --waf --cache-poison --lib-versions
-
-# AI triage + attack plan on the findings (auto-detects Ollama/Groq/Anthropic)
-python3 bounty_recon.py -t target.com --profile safe --ai-triage --ai-plan
+git clone https://github.com/ikatsento/bugbounty
+cd bugbounty
+pip install -e .            # or: pip install -e ".[all]" for AI/crawl extras
+bounty-recon --check-tools  # see which external tools are present
 ```
 
-Everything is now **one file** — `bounty_recon.py`. The old `claude_hunter.py`
-and `artemis_triage.py` have been merged into it (`--ai-triage` / `--ai-plan`).
+Python 3.9+. Core deps: `httpx`, `dnspython`. External tools (optional but
+recommended) install via the hints printed by `--check-tools`.
 
-`--html` now writes an **interactive dashboard** (v4.1): severity donut, stat tiles,
-live text/severity filtering, collapsible findings with copy-to-clipboard, and
-foldable recon sections (subdomains, live hosts, tech, params, WAF, AI plan). It's
-a single self-contained file — open it anywhere, no server, no external assets.
+## Scope is mandatory
 
-**v4.2 — fewer false positives + inline verification.** The CVE fingerprinter now
-rejects catch-all 404/error pages, SPA indexes, path-echo matches, and substring
-bleed (e.g. `nable` in `enable`), so it only flags a *live product page*. SSTI
-uses a randomized differential (random `a*b` + baseline + reflected-literal check)
-instead of a fixed `{{7*7}}`→`49`. And every actionable finding now prints its
-**copy-paste verification commands** (`↳ verify:` lines) right in the terminal —
-what to run and how, per class (SSRF, XSS, IDOR, SSTI, CORS, CSP, …).
+The tool will not scan without a scope. Define it in a file (one rule per line):
 
-**v4.3 — framework mapping.** Every finding is now tagged to **MITRE ATT&CK**,
-**OWASP Top 10 (2021)** and **OWASP WSTG** (the `🗺` line in the terminal, chips in
-the HTML report, a `**Framework:**` line in Markdown) — reports that speak the
-language triagers trust. See [`METHODOLOGY.md`](./METHODOLOGY.md). *(Mapping inspired
-by [BitterSecurity/Decepticon](https://github.com/BitterSecurity/Decepticon), Apache-2.0.)*
-
-**v4.4 — tests, SARIF, deeper JWT, more secrets.** A **pytest suite** now covers
-the pure logic (JWT audit, secret library, SARIF, cookies, entropy, dedup,
-severity order) — run `pip install -r requirements-dev.txt && pytest -q`.
-`--sarif` writes a **SARIF 2.1.0** report for CI / code-scanning. The JWT audit
-gained **alg-confusion (RS/ES→HS), `kid` injection and `jku`/`x5u` key-injection**
-detection. The secret library added **20+ distinctive 2020-2026 token formats**
-(GitLab/npm/fine-grained-GitHub PATs, Telegram, Discord, DigitalOcean, Vault,
-Square, PyPI, Postman, `sk-ant-`, private-key blocks…). Modern 2020-2026
-technique recipes (request smuggling/H2 desync, web cache deception, OAuth/SAML,
-client-side gadgets) were added to [`ARSENAL.md`](./ARSENAL.md) as verified
-recipes — deliberately **not** FP-prone auto-probes.
-
-**v4.6 — unauthenticated-only (login replay removed).** This tool is
-**no-login by design**: it never sends a cookie, session or auth header — every
-module is pure unauthenticated black-box discovery. (The `--cookie` /
-`--auth-state` / `--header` login flags briefly added in v4.5 were removed.)
-Two unauthenticated checks, generalised from an authorised engagement, remain:
-- **`--access-bypass`** — on endpoints that answer 401/403, retry with
-  path-normalisation (`/%2e/`, `..;/`, `//`) **and** trusted-proxy header spoofs
-  (`X-Forwarded-For`, `X-Original-URL`, …); report a High if a variant returns
-  200 (confirm by hand). No credentials needed — it tests whether the edge/origin
-  ACL can be tricked.
-- **`--tls-downgrade`** — flags https endpoints that 3xx-redirect to cleartext
-  `http://`. Both are in the `safe`/`full` profiles.
-
-**v4.7 — reflected-XSS surface + richer SSRF.** Attack-surface techniques drawn
-from [XSSRush](https://github.com/N45HT/XSSRush) and
-[SSRFmap](https://github.com/swisskyrepo/SSRFmap), re-implemented to fit the
-unauthenticated, no-browser design:
-- **`--xss`** — reflects a unique canary plus a special-character matrix
-  (`<>"'`` ` ``(){};=/`) through query params, then reports which **breakout
-  chars survive unescaped** and classifies the context (`html-tag` / `attribute`
-  / `javascript`). HTTP-only, so it's an XSS **lead to confirm in a browser** —
-  it never claims execution (no false "alert fired"). In the `safe`/`full` profiles.
-- **Richer SSRF** — the cloud-metadata target set grew (Alibaba `100.100.100.200`,
-  Oracle OCI, Packet) and a `SSRF_BYPASS_PAYLOADS` list (decimal/hex/IPv6
-  loopback, `gopher://`/`dict://`/`file://`) now feeds the manual SSRF recipe.
-  32 tests, green.
-
----
-
-## Repository Structure
-
-```
-bugbounty/
-├── bounty_recon.py          ← the whole tool (recon + scan + AI triage + report)
-├── ARSENAL.md               ← payloads, oneliners, WAF bypass, technique radar, submission rules
-├── TOOLS.md                 ← ~400-tool catalog by phase + one-shot install
-├── METHODOLOGY.md           ← MITRE ATT&CK / OWASP Top-10 / WSTG framework mapping
-├── requirements.txt
-├── Payloads/                ← payload library
-│   ├── xss.txt   ssti.txt   sqli.txt   ssrf.txt
-│   ├── lfi.txt   cmd_injection.txt      waf_bypass.txt
-├── xxe/
-│   ├── basic.xml  svg_xxe.svg  docx_xxe.py
-├── Checklist/
-│   ├── 2026_methodology.md  modern_surface.md
-├── exploit_chains/
-│   ├── xss_to_ato.md  ssrf_to_rce.md
-└── report_templates/
-    └── report.md
+```text
+# scope.example.txt
+example.com            # apex + all sub-domains
+*.api.example.com      # sub-domains only
+203.0.113.0/24         # a CIDR range
+!admin.example.com     # exclusion — always wins
 ```
 
----
+Matching rules:
+- **Default-deny:** an empty scope allows nothing; no implicit "allow all".
+- **Exclusions (`!`) always win** over includes.
+- Bare `example.com` matches the apex *and* its sub-domains.
+- `*.example.com` matches sub-domains only (not the apex).
+- Look-alikes (`example.com.evil.com`, `evilexample.com`) never match.
 
-## Scan Profiles
+Every outbound request in the package passes through the scope guard, so an
+active scope makes out-of-scope requests impossible — including targets handed
+to orchestrated tools like nuclei.
 
-| Profile | What runs | Traffic |
-|---------|-----------|---------|
-| `passive` | subdomains, DNS, live hosts, tech, endpoint sweep, headers, TLS, CORS, exposures, JS secrets, wayback, params, CVE fingerprint, lib-versions | read-only |
-| `safe` | passive **+** open-redirect, IDOR, LFI/XXE surface, race hints, cache-poison, nuclei | non-destructive probes |
-| `aggressive` | **all** modules + SSTI/prototype-pollution injection + active SSRF OOB (implies `--active`) | intrusive |
-
-Individual `--<module>` flags still work and can be combined with any profile.
-
----
-
-## Key Flags
-
-| Flag | Purpose |
-|------|---------|
-| `--profile passive\|safe\|aggressive` | module bundle + safety posture |
-| `--active` | allow intrusive out-of-band probes |
-| `--threads N` / `--rate R` / `--retries N` / `--timeout S` | concurrency, global req/s cap, retry/backoff |
-| `--ssrf-callback URL` | OOB listener for active SSRF (needs `--active`) |
-| `--ai-triage` / `--ai-plan` | 3-phase AI triage / attack plan over findings |
-| `--ai-analyze` | AI deep-analysis of the WHOLE scan: coverage gaps the scanner missed, deeper manual leads, chains, final analyst report |
-| `--ai-provider auto\|ollama\|groq\|anthropic` / `--ai-model` / `--ai-min-sev` | AI backend + scope |
-| `--html` / `--json` / `--sarif` | extra report formats (Markdown always written; SARIF 2.1.0 for CI) |
-| `--access-bypass` / `--tls-downgrade` | unauthenticated: 401/403 bypass — path-norm (~37 variants) + header spoof/combos + **HTTP method tampering**, **status-change aware** (flags the `403→302/405/500` tell, not just 200); https→http downgrade |
-| `--xss` | reflected-XSS surface: canary + metachar reflection matrix, context-classified (HTTP-only lead) |
-| `--manual` | write a per-target `*_MANUAL.md` by-hand playbook: recon→content→triage pipeline, 403→302 bypass matrix, per-class one-liners (curl/ffuf/sqlmap/dalfox/nuclei/wscat), red-team chaining matrix, OOB gate |
-| `--tools` | audit 20 offensive CLIs (subfinder/httpx/katana/gau/gf/ffuf/dalfox/sqlmap/ghauri/nuclei/dnsx/naabu/arjun/interactsh/…) + target-wired install hints & one-liners |
-| `--redteam` | bundle: `--full` + `--manual` + `--deep` + `--content` + `--all-hosts` + all bypass modules |
-| `--content` | brute-force hidden folders/files per host (~250-path list) + scan readable files for secrets (exposed-credential = High) |
-| `--max-hosts N` / `--all-hosts` | run the per-host modules against N live subdomains (default 25) / every live subdomain |
-| `--deep` | **deep active injection across ALL discovered params**: SQLi (error/boolean/time), command-injection, NoSQLi, LFI, open-redirect, SSRF, XSS, SSTI. Time/cmdi/OOB probes require `--active` |
-| `--oob HOST` | OOB callback host (interactsh/Collaborator) for blind SSRF/command-injection (defaults to `--ssrf-callback`) |
-| `--cve-feed` | query the **live NVD CVE feed** for each detected technology (fresh CVE leads) |
-| `--update-templates` | run `nuclei -update-templates` first (grab the newest CVE templates) |
-| `--full` | enable every module (read-only + active) |
-
-Run `python3 bounty_recon.py --help` for the complete list.
-
----
-
-## Module Reference (highlights)
-
-Subdomain enum (crt.sh/HackerTarget/AlienVault/Anubis/RapidDNS/SecurityTrails) ·
-DNS + dangling-CNAME takeover (22 services) · live-host + tech fingerprint ·
-80+ sensitive-path sweep with soft-404 filter · security headers + CSP analysis ·
-TLS (expiry, TLS 1.0/1.1, weak ciphers) · **CORS bypass matrix** · exposures
-(.git, source maps, JWKS) · GraphQL audit · WAF fingerprint · SSRF · open redirect ·
-SSTI · prototype pollution · race hints · IDOR · LFI/XXE surface · **cache poisoning** ·
-**outdated-JS-lib (retire.js-lite)** · entropy-gated JS secret scan · JWT audit ·
-Wayback + param mining · IDN homoglyph · CVE fingerprints · nuclei wrapper (OAST on) ·
-Dalfox/nuclei import · **AI 3-phase triage** · **AI attack plan**.
-
----
-
-## AI Triage & deep analysis
-
-`--ai-triage` runs a 3-phase review (worth pursuing? → reproduce → CVSS severity &
-report) on each in-memory finding at or above `--ai-min-sev`, then writes the
-confirmed set into the Markdown/JSON/HTML report.
-
-`--ai-analyze` (v4.9) is different: it feeds the AI the **whole scan** — hosts,
-tech, endpoints, mined params and findings — and asks it to reason about what the
-deterministic modules **missed**: coverage gaps, concrete deeper manual leads per
-surface, plausible chains, and a final analyst verdict. It's the "the scanner is
-dumb, have a senior tester read everything and tell me what to check next" pass.
-Leads are unproven — verify before reporting. Example:
+## Usage
 
 ```bash
-./.venv/bin/python bounty_recon.py -t target.com --profile safe --xss \
-    --access-bypass --tls-downgrade --ai-analyze --ai-triage --json --out-dir ./reports
+# Single target, one touch — auto-scopes to exactly that target:
+bounty-recon -t example.com --all
+
+# Full passive recon + native detectors, scope from a file
+bounty-recon example.com --scope scope.example.txt
+
+# Inline scope, skip sub-domain enum, add nuclei, write all report formats
+bounty-recon example.com --in-scope example.com --no-subs --nuclei -o report
+
+# Just the header/CORS posture, JSON to stdout
+bounty-recon example.com --in-scope '*.example.com' --format json
 ```
 
-Providers, in auto-detect order:
+Exit code is `1` if any Critical/High finding is present (CI-friendly), else `0`.
 
-```bash
-# Local & free
-brew install ollama && ollama pull llama3.2 && ollama serve
-# Groq
-export GROQ_API_KEY=gsk_...
-# Anthropic (override model with ANTHROPIC_MODEL, default claude-sonnet-5-5)
-export ANTHROPIC_API_KEY=sk-ant-...
+### Output
+
+`--out PREFIX` writes `PREFIX.md`, `PREFIX.json`, and `PREFIX.sarif`
+(SARIF 2.1.0 → ingestible by GitHub code-scanning). Findings carry a
+**confidence** level (`confirmed` / `firm` / `tentative`) so you can separate a
+proven issue from a mere signal — the thing that keeps noise out of reports.
+
+## Package layout
+
+```
+bounty_recon/
+  scope.py            # hard scope enforcement (the safety core)
+  core/               # Finding/ScanResult models, HTTP client, rate limiter
+  recon/              # subdomains, dns, live
+  detect/             # native detectors: headers, cors, secrets, exposures
+  orchestrate/        # external-tool runners: tools, nuclei, dalfox, sqlmap
+  report/             # dedup, markdown, json, sarif
+  pipeline.py         # scope -> recon -> detect -> orchestrate -> report
+  cli.py              # argparse entry point (bounty-recon)
+tests/                # scope / models / report / orchestrate / cli
+legacy/               # the v5.x monolith, preserved for reference
 ```
 
----
+## Status
 
-## Recommended External Tool Stack
+This is the v6 rebuild. The v5.x single-file implementation is preserved under
+[`legacy/`](legacy/) and in git history. See [`PORTING.md`](PORTING.md) for what
+has been ported and what is still being migrated from the monolith.
 
-```bash
-go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest
-go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest
-go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
-go install -v github.com/projectdiscovery/interactsh/cmd/interactsh-client@latest
-go install -v github.com/hahwul/dalfox/v2@latest
-go install -v github.com/lc/gau/v2/cmd/gau@latest
-go install -v github.com/ffuf/ffuf/v2@latest
-```
+## License
 
-Pair with Burp Suite / Caido for manual testing and `interactsh-client` for OOB.
-
-For the **full stack** (ProjectDiscovery + tomnomnom + per-class exploit tools,
-~400 tools by category) and a one-shot installer, see **[`TOOLS.md`](./TOOLS.md)**.
-For payloads, modern oneliners and the technique radar, see **[`ARSENAL.md`](./ARSENAL.md)**.
-
----
-
-*All tools and payloads are for authorized security testing only.
-Unauthorized use against systems you don't own is illegal.*
-
----
-
-## Authorship & credits
-
-- **Original toolkit © [@ikatsento](https://github.com/ikatsento)** — the
-  `bounty_recon.py` scanner, repo structure, payload/checklist library and all
-  releases through v4.10 are the repository owner's own work.
-- **v5.0 / v5.1 upgrades** (manual-methods playbook, WAF/403 bypass overhaul,
-  deep active-injection engine, live CVE feed) were implemented with **Claude Code**
-  at the owner's request, as additive changes on top of that original work.
-- Techniques and payloads are grounded in widely-published community knowledge
-  (the bundled `security-arsenal`, HackTricks, and the public write-ups below),
-  not invented. Every active check is a *lead* to confirm by hand before reporting.
-
-### Sources (public, 2024–2026)
-
-- HackTricks — [403 & 401 Bypasses](https://book.hacktricks.xyz/network-services-pentesting/pentesting-web/403-and-401-bypasses)
-- InfoSec Write-ups — [The Ultimate Guide to 403 Forbidden Bypass (2025 edition)](https://infosecwriteups.com/the-ultimate-guide-to-403-forbidden-bypass-2025-edition-1b2e852e503e)
-- Intigriti — [Discovering hidden parameters: an advanced guide](https://intigriti.com/researchers/blog/hacking-tools/finding-hidden-input-parameters)
-- YesWeHack — [Parameter discovery: a quick guide to start](https://www.yeswehack.com/learn-bug-bounty/parameter-discovery-quick-guide-to-start)
-- amrelsagaei — [Bug Bounty Hunting Methodology 2025](https://github.com/amrelsagaei/Bug-Bounty-Hunting-Methodology-2025)
-- ProjectDiscovery — [Nuclei docs: template selection / filtering](https://docs.projectdiscovery.io/tools/nuclei/running) · NVD — [CVE API 2.0](https://nvd.nist.gov/developers/vulnerabilities)
-- HackTricks — [CRLF (%0D%0A) Injection](https://book.hacktricks.xyz/pentesting-web/crlf-0d-0a) · OWASP WSTG — [Testing for HTTP Response Splitting](https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/07-Input_Validation_Testing/15-Testing_for_HTTP_Response_Splitting)
-- Perimeter pre-auth CVE briefings (2024–2026): Horizon3, VulnCheck, Greenbone, SOCRadar — used to seed the recent CVE fingerprints (GitLab/Jenkins/Confluence/Ivanti/Fortinet/PaperCut/ColdFusion/SonicWall/Grafana/Cisco ISE). Always confirm the exact version against the vendor advisory / CISA KEV.
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bounty-recon"
+description = "All-in-one bug-bounty recon, scanner, active-injection engine & cross-model AI triage"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+dynamic = ["version"]
+authors = [{ name = "ikatsento" }]
+keywords = ["bug-bounty", "recon", "security", "scanner", "pentest"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+dependencies = [
+    "httpx[http2]>=0.27",
+    "dnspython>=2.6",
+    "rich>=13.7",
+    "packaging>=21.0",
+]
+
+[project.optional-dependencies]
+ai = ["anthropic>=0.40"]
+crawl = ["playwright>=1.47"]
+dev = ["pytest>=8.0"]
+all = ["anthropic>=0.40", "playwright>=1.47"]
+
+[project.scripts]
+bounty-recon = "bounty_recon.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/ikatsento/bugbounty"
+
+[tool.setuptools.packages.find]
+include = ["bounty_recon*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "bounty_recon.VERSION" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["legacy", "reports", "poc", ".git", ".venv", "*.egg-info"]

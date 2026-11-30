@@ -10,3 +10,8 @@ anthropic>=0.40
 # ── Optional: dynamic crawl (--playwright) ───────────────────────────────────
 # Also run once after install:  playwright install chromium
 playwright>=1.47
+
+# ── Optional: more accurate version parsing for CVE verification (v5.4) ───────
+# Used by parse_version() when present; a stdlib tuple fallback is used otherwise,
+# so this is NOT required. (It usually ships with pip already.)
+packaging>=21.0

@@ -65,16 +65,21 @@ def test_candidate_bypass_rejects_fp_shapes():
 
 # ── v5.0: status-change bypass (the "403 → 302" signal) ─────────────────────
 def test_status_change_bypass_fires_only_on_denied_baseline():
-    # a blocked 403/401 that becomes 3xx/405/5xx = a different code path reached
-    assert b._status_change_bypass(403, 302) is True
-    assert b._status_change_bypass(403, 301) is True
+    # a blocked 403/401 that becomes 405/5xx = a different code path reached
     assert b._status_change_bypass(403, 405) is True
     assert b._status_change_bypass(403, 500) is True
-    assert b._status_change_bypass(401, 307) is True
+    assert b._status_change_bypass(403, 502) is True
+    # REDIRECTS are NOT a standalone bypass signal — a 403→3xx is overwhelmingly just
+    # path normalisation (e.g. a '%2f' suffix redirecting to the trailing-slash form),
+    # which previously flooded reports with bogus "ACL bypass" Mediums.
+    assert b._status_change_bypass(403, 302) is False
+    assert b._status_change_bypass(403, 301) is False
+    assert b._status_change_bypass(401, 307) is False
+    assert b._status_change_bypass(403, 308) is False
     # no change / not a tracked code / baseline not denied → not a signal
     assert b._status_change_bypass(403, 403) is False
     assert b._status_change_bypass(403, 404) is False   # 404 is not in the change set
-    assert b._status_change_bypass(200, 302) is False   # baseline must be 401/403
+    assert b._status_change_bypass(200, 500) is False   # baseline must be 401/403
     assert b._status_change_bypass(302, 200) is False
 
 
@@ -213,6 +218,26 @@ def test_fetch_cves_stopwords_short_circuit():
     assert b.fetch_cves_for_tech("html") == []
     assert b.fetch_cves_for_tech("js") == []
     assert b.fetch_cves_for_tech("") == []
+
+
+def test_fetch_cves_skips_client_side_and_infra_tokens():
+    # client-side build libs run in the browser → no server-CVE feed, no network
+    for lib in ("tailwind", "bootstrap", "jquery", "react"):
+        assert b.fetch_cves_for_tech(lib) == []
+    # CDN/WAF tokens are detected by fingerprint, never by version → no keyword feed
+    for infra in ("cloudflare", "akamai", "fastly"):
+        assert b.fetch_cves_for_tech(infra) == []
+
+
+def test_active_param_targets_rejects_bogus_host_from_relative_endpoint():
+    # a RELATIVE discovered endpoint must resolve against the scanned host, never
+    # promote its first segment to a hostname ('https://api/features?fresh=…' bug)
+    r = b.ScanResult(target="t.com")
+    r.endpoints = ["api/features?fresh=1"]
+    tg = b.active_param_targets(r, [], "https://t.com")
+    assert all(b.urlsplit(u).netloc == "t.com" for u in tg) if hasattr(b, "urlsplit") else True
+    assert any("t.com/api/features" in u for u in tg)
+    assert not any(u.startswith("https://api/") for u in tg)
 
 
 def test_webdav_methods_added():
