@@ -78,6 +78,7 @@ class ScanResult:
     technologies: dict = field(default_factory=dict)
     endpoints: list = field(default_factory=list)
     parameters: list = field(default_factory=list)
+    surface: dict = field(default_factory=dict)   # vuln-class -> sample param URLs
     findings: list[Finding] = field(default_factory=list)
     tool_runs: list[dict] = field(default_factory=list)   # orchestrated tool metadata
     summary: dict = field(default_factory=dict)

@@ -4,6 +4,9 @@ reports/
 *_report_*.md
 nuclei_output.jsonl
 *.json
+*.sarif
+# scan reports are named <fqdn>.md (dotted stem); project docs (README.md…) are not
+*.*.md
 !report_templates/*.md
 
 # Python

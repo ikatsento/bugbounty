@@ -19,6 +19,13 @@ def render_markdown(result: ScanResult) -> str:
     lines.append(f"- **Findings:** {sev_line}")
     lines.append("")
 
+    if result.surface:
+        lines.append("## Attack surface (parameters by vuln class)")
+        lines.append("")
+        for cls, urls in sorted(result.surface.items()):
+            lines.append(f"- **{cls}** — {len(urls)} candidate URL(s), e.g. `{urls[0]}`")
+        lines.append("")
+
     findings = result.sorted_findings()
     if not findings:
         lines.append("_No findings._")

@@ -30,8 +30,15 @@ drove the recurring false-positive fixes in the old CHANGELOG.
 Prioritized. Each should land as a `detect/` or `orchestrate/` module emitting
 `Finding` objects, with tests, and must route requests through `core.http`.
 
+**Done since initial rebuild:**
+- URL harvest (gau + katana) → `orchestrate/urls.py`
+- Parameter discovery + vuln-class surface map → `recon/params.py`
+- dalfox wired into the pipeline over discovered parameterized URLs
+
 **High value, low FP (do next):**
 - Content discovery → `orchestrate/ffuf.py` (seed exposures with discovered paths)
+- Wire sqlmap over SQLi-candidate params from the surface map (capped, opt-in)
+- Native open-redirect + SSRF confirmation on redirect/ssrf-class params
 - Spring Actuator secret extraction (`audit_actuator`) → fold into `detect/exposures.py`
 - Version-aware CVE fingerprinting (`check_cve_fingerprints`, KEV catalog)
 

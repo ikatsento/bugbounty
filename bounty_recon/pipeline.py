@@ -10,7 +10,15 @@ from bounty_recon.core.http import close_client
 from bounty_recon.core.models import ScanResult
 from bounty_recon.detect import DETECTORS
 from bounty_recon.orchestrate.nuclei import run_nuclei
-from bounty_recon.recon import check_live, enum_subdomains, resolve_dns
+from bounty_recon.orchestrate.dalfox import run_dalfox
+from bounty_recon.orchestrate.urls import harvest_urls
+from bounty_recon.recon import (
+    check_live,
+    enum_subdomains,
+    parameterized,
+    resolve_dns,
+    surface_map,
+)
 
 
 @dataclass
@@ -19,7 +27,10 @@ class ScanConfig:
     enum_subs: bool = True
     run_detectors: bool = True
     run_nuclei: bool = False
+    harvest_urls: bool = False
+    run_dalfox: bool = False
     max_hosts: int = 25
+    max_dalfox_urls: int = 150
     log: Callable[[str], None] = field(default=print)
 
 
@@ -60,6 +71,19 @@ def run_scan(cfg: ScanConfig, sc: _scope.Scope) -> ScanResult:
 
         live_urls = [h["url"] for h in result.live_hosts]
 
+        # 3b. URL harvest (gau + katana) -> param discovery -> surface map.
+        param_urls: list[str] = []
+        if cfg.harvest_urls and live_urls:
+            _log(cfg, "[*] Harvesting URLs (gau + katana)...")
+            urls, umeta = harvest_urls(cfg.domain, live_urls)
+            result.tool_runs.append(umeta)
+            result.endpoints = urls
+            param_urls = parameterized(urls)
+            result.parameters = param_urls
+            result.surface = surface_map(urls)
+            _log(cfg, f"    {len(urls)} URL(s), {len(param_urls)} with parameters; "
+                      f"surface classes: {', '.join(result.surface) or 'none'}")
+
         # 4. Native detectors (header posture, CORS).
         if cfg.run_detectors and live_urls:
             _log(cfg, "[*] Running native detectors...")
@@ -81,6 +105,16 @@ def run_scan(cfg: ScanConfig, sc: _scope.Scope) -> ScanResult:
             for f in findings:
                 result.add(f)
             _log(cfg, f"    nuclei: {meta.get('reason') or f'{len(findings)} finding(s)'}")
+
+        # 6. Active XSS testing on discovered parameterized URLs (dalfox).
+        if cfg.run_dalfox and param_urls:
+            targets = param_urls[: cfg.max_dalfox_urls]
+            _log(cfg, f"[*] Running dalfox on {len(targets)} parameterized URL(s)...")
+            findings, meta = run_dalfox(targets)
+            result.tool_runs.append(meta)
+            for f in findings:
+                result.add(f)
+            _log(cfg, f"    dalfox: {meta.get('reason') or f'{len(findings)} finding(s)'}")
     finally:
         close_client()
         _scope.set_active(None)

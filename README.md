@@ -8,8 +8,9 @@ deep scanning to best-in-class tools, and — above all — **refuses to touch a
 target outside an explicit, authorized scope.**
 
 ```
-scope gate ──► recon ──► native detectors ──► tool orchestration ──► report
- (default-deny)  (subs/DNS/live)  (headers, CORS)   (nuclei, …)      (md/json/sarif)
+scope gate ─► recon ─► URL harvest ─► native detectors ─► tool orchestration ─► report
+(default-deny) (subs/DNS/   (gau+katana →    (headers, CORS,    (nuclei, dalfox,   (md/json/
+                live)        param surface)   secrets, exposed)   sqlmap)            sarif)
 ```
 
 > ⚠️ **Authorized use only.** This tool is for targets you are explicitly
@@ -76,6 +77,9 @@ bounty-recon -t example.com --all
 
 # Full passive recon + native detectors, scope from a file
 bounty-recon example.com --scope scope.example.txt
+
+# Harvest URLs + map attack surface by vuln class, then active XSS test
+bounty-recon example.com --in-scope example.com --dalfox
 
 # Inline scope, skip sub-domain enum, add nuclei, write all report formats
 bounty-recon example.com --in-scope example.com --no-subs --nuclei -o report
