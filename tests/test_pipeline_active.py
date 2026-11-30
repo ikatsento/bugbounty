@@ -32,6 +32,8 @@ def test_run_scan_invokes_active_and_cve(monkeypatch):
 
     monkeypatch.setattr(P, "PASSIVE_DETECTORS", {"p": mk("passive")})
     monkeypatch.setattr(P, "ACTIVE_DETECTORS", {"a": mk("active")})
+    monkeypatch.setattr(P, "HOST_DETECTORS", {})          # skip real graphql/jwt
+    monkeypatch.setattr(P, "ACTIVE_URL_DETECTORS", {})    # skip real 403-bypass
     monkeypatch.setattr(P.cve_engine, "run", mk("cve"))
 
     cfg = P.ScanConfig(domain="example.com", enum_subs=True, harvest_urls=True,

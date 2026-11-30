@@ -1,16 +1,18 @@
-"""Native detectors.
+"""Native detectors, grouped by how the pipeline drives them.
 
-PASSIVE_DETECTORS run once per live host URL and send no payloads
-(header posture, CORS, secret extraction, sensitive-path exposure).
+PASSIVE_DETECTORS   — per discovered URL, no payloads (headers, CORS, secrets,
+                      sensitive-path exposure).
+HOST_DETECTORS      — once per live host (GraphQL introspection, JWT weaknesses).
+ACTIVE_URL_DETECTORS— per discovered URL, intrusive, needs no params
+                      (401/403 access-control bypass).
+ACTIVE_DETECTORS    — per parameterized URL, intrusive, confirm-first
+                      (SQLi, SSTI, LFI, open-redirect, SSRF, CRLF, CMDi, NoSQLi).
 
-ACTIVE_DETECTORS send payloads and MUST only run when active mode is enabled;
-they operate on discovered parameterized URLs and confirm before reporting
-(SQLi, SSTI, LFI, open-redirect, SSRF, CRLF, command injection, NoSQLi).
-
-CVE fingerprinting lives in :mod:`bounty_recon.cve` and runs per live host.
+Version-aware CVE fingerprinting lives in :mod:`bounty_recon.cve`.
 """
 
 from bounty_recon.detect import headers, cors, secrets, exposures
+from bounty_recon.detect import graphql, jwt, access_control
 from bounty_recon.detect import (
     sqli, ssti, lfi, open_redirect, ssrf, crlf, cmdi, nosqli,
 )
@@ -20,6 +22,15 @@ PASSIVE_DETECTORS = {
     "cors": cors.run,
     "secrets": secrets.run,
     "exposures": exposures.run,
+}
+
+HOST_DETECTORS = {
+    "graphql": graphql.run,
+    "jwt": jwt.run,
+}
+
+ACTIVE_URL_DETECTORS = {
+    "access_control": access_control.run,
 }
 
 ACTIVE_DETECTORS = {
@@ -33,11 +44,12 @@ ACTIVE_DETECTORS = {
     "nosqli": nosqli.run,
 }
 
-# Backwards-compatible alias: the passive set is the default "detectors".
+# Backwards-compatible alias.
 DETECTORS = PASSIVE_DETECTORS
 
 __all__ = [
-    "PASSIVE_DETECTORS", "ACTIVE_DETECTORS", "DETECTORS",
-    "headers", "cors", "secrets", "exposures",
+    "PASSIVE_DETECTORS", "HOST_DETECTORS", "ACTIVE_URL_DETECTORS",
+    "ACTIVE_DETECTORS", "DETECTORS",
+    "headers", "cors", "secrets", "exposures", "graphql", "jwt", "access_control",
     "sqli", "ssti", "lfi", "open_redirect", "ssrf", "crlf", "cmdi", "nosqli",
 ]

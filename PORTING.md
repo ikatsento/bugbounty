@@ -38,6 +38,10 @@ Prioritized. Each should land as a `detect/` or `orchestrate/` module emitting
   `sqli`, `ssti`, `lfi`, `open_redirect`, `ssrf`, `crlf`, `cmdi`, `nosqli`
   (shared primitives in `detect/_active.py`), run on the param surface under `--active`
 - Version-aware CVE fingerprinting + CISA KEV → `cve/` (`--cve`)
+- GraphQL introspection, JWT weaknesses, sub-domain takeover, 403/401
+  access-control bypass → `detect/` (host/active-url detectors)
+- Content discovery (ffuf + native fallback) → `orchestrate/ffuf.py` (`--content`)
+- sqlmap over SQLi-class candidates → wired in the pipeline (`--sqlmap`)
 
 **High value, low FP (do next):**
 - Content discovery → `orchestrate/ffuf.py` (seed exposures with discovered paths)

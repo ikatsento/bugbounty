@@ -77,6 +77,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "params — INTRUSIVE; authorized scope only (implies --crawl)")
     rg.add_argument("--cve", action="store_true",
                     help="version-aware CVE fingerprinting of live hosts")
+    rg.add_argument("--content", action="store_true",
+                    help="content discovery — brute-force hidden paths/APIs (ffuf or native)")
+    rg.add_argument("--sqlmap", action="store_true",
+                    help="run sqlmap on SQLi-class candidate URLs (capped; intrusive)")
     rg.add_argument("--max-hosts", type=int, default=25, help="cap live hosts scanned")
     rg.add_argument("--threads", type=int, default=20)
     rg.add_argument("--rate", type=float, default=0.0, help="global req/s cap (0=unlimited)")
@@ -137,6 +141,8 @@ def main(argv: list[str] | None = None) -> int:
         run_dalfox=args.dalfox or args.all,
         active=args.active or args.all,
         run_cve=args.cve or args.all,
+        content=args.content or args.all,
+        run_sqlmap=args.sqlmap or args.all,
         max_hosts=args.max_hosts,
         log=lambda m: print(m, file=sys.stderr),
     )
