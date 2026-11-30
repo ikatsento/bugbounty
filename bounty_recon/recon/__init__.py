@@ -9,6 +9,7 @@ from bounty_recon.recon.params import (
     params_of,
     surface_map,
 )
+from bounty_recon.recon import jsintel
 
 __all__ = ["enum_subdomains", "resolve_dns", "check_live",
-           "classify_url", "parameterized", "params_of", "surface_map"]
+           "classify_url", "parameterized", "params_of", "surface_map", "jsintel"]

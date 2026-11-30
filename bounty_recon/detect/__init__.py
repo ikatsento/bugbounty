@@ -11,8 +11,9 @@ ACTIVE_DETECTORS    — per parameterized URL, intrusive, confirm-first
 Version-aware CVE fingerprinting lives in :mod:`bounty_recon.cve`.
 """
 
-from bounty_recon.detect import headers, cors, secrets, exposures
+from bounty_recon.detect import headers, cors, secrets, exposures, infoleak
 from bounty_recon.detect import graphql, jwt, access_control, host_header, xxe
+from bounty_recon.detect import sourcemap
 from bounty_recon.detect import (
     sqli, ssti, lfi, open_redirect, ssrf, crlf, cmdi, nosqli,
 )
@@ -22,11 +23,13 @@ PASSIVE_DETECTORS = {
     "cors": cors.run,
     "secrets": secrets.run,
     "exposures": exposures.run,
+    "infoleak": infoleak.run,
 }
 
 HOST_DETECTORS = {
     "graphql": graphql.run,
     "jwt": jwt.run,
+    "sourcemap": sourcemap.run,
 }
 
 ACTIVE_URL_DETECTORS = {
@@ -52,7 +55,7 @@ DETECTORS = PASSIVE_DETECTORS
 __all__ = [
     "PASSIVE_DETECTORS", "HOST_DETECTORS", "ACTIVE_URL_DETECTORS",
     "ACTIVE_DETECTORS", "DETECTORS",
-    "headers", "cors", "secrets", "exposures", "graphql", "jwt", "access_control",
-    "host_header", "xxe",
+    "headers", "cors", "secrets", "exposures", "infoleak",
+    "graphql", "jwt", "sourcemap", "access_control", "host_header", "xxe",
     "sqli", "ssti", "lfi", "open_redirect", "ssrf", "crlf", "cmdi", "nosqli",
 ]

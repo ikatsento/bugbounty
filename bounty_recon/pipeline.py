@@ -31,6 +31,7 @@ from bounty_recon.recon import (
 )
 from bounty_recon.recon.dns import check_dns_takeover
 from bounty_recon.recon.params import classify_url
+from bounty_recon.recon import jsintel
 
 
 @dataclass
@@ -161,6 +162,36 @@ def run_scan(cfg: ScanConfig, sc: _scope.Scope) -> ScanResult:
                         if u not in result.surface[cls] and len(result.surface[cls]) < 25:
                             result.surface[cls].append(u)
             _log(cfg, f"    {len(discovered)} path(s) discovered")
+
+        # 3d. JavaScript intelligence — mine JS for hidden API endpoints,
+        #     Next.js routes and referenced cloud buckets (SPA surface expander).
+        if cfg.harvest_urls and live_urls:
+            ji = jsintel.harvest(live_urls)
+            ji_endpoints = ji.get("endpoints", [])
+            if ji_endpoints:
+                result.endpoints = sorted(set(result.endpoints) | set(ji_endpoints))
+                probe_urls = list(dict.fromkeys(probe_urls + ji_endpoints))
+                jp = parameterized(ji_endpoints)
+                if jp:
+                    param_urls = list(dict.fromkeys(param_urls + jp))
+                    result.parameters = param_urls
+                for u in ji_endpoints:
+                    for cls in classify_url(u):
+                        result.surface.setdefault(cls, [])
+                        if u not in result.surface[cls] and len(result.surface[cls]) < 25:
+                            result.surface[cls].append(u)
+            for b in ji.get("buckets", []):
+                result.add(Finding(
+                    severity="Info", title="References external cloud bucket",
+                    target=b, confidence="firm", detector="recon.jsintel",
+                    evidence=f"Target content references cloud storage URL {b}. "
+                             "Manually verify the bucket ACL is not public (out of "
+                             "scope to probe automatically).",
+                    remediation="Confirm the bucket denies public list/read.",
+                    cwe="CWE-200", tags=["bucket", "info-leak", "manual"]))
+            if ji_endpoints or ji.get("buckets"):
+                _log(cfg, f"[*] JS intel: {len(ji_endpoints)} endpoint(s), "
+                          f"{len(ji.get('buckets', []))} bucket ref(s)")
 
         # 4. Passive native detectors (header posture, CORS, secrets, exposures, ...).
         if cfg.run_detectors and probe_urls:

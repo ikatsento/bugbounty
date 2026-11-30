@@ -47,6 +47,14 @@ Prioritized. Each should land as a `detect/` or `orchestrate/` module emitting
   bridge to authenticated surface; imported URLs feed the surface + detectors
 - Web-pentest oneliner/payload reference → `docs/ONELINERS.md`
 - Fixed a live GraphQL SPA false positive (require a JSON response, not HTML)
+- JS intelligence → `recon/jsintel.py`: mines JS bundles / Next.js build
+  manifest for hidden API endpoints (feed the surface) + referenced cloud
+  buckets (reported scope-safe, never probed out of scope)
+- Source-map exposure → `detect/sourcemap.py` (+ secret mining of sourcesContent)
+- Sensitive-information disclosure → `detect/infoleak.py` (stack traces, debug
+  mode, directory listing, private keys, internal IPs, PII)
+- FP cleanup: header/CORS findings origin-scoped; XXE note gated to 200/500;
+  access-control rejects edge/SPA app-shell "bypasses"
 
 **High value, low FP (do next):**
 - Content discovery → `orchestrate/ffuf.py` (seed exposures with discovered paths)

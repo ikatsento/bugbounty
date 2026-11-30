@@ -34,6 +34,9 @@ maintained tools. So this tool keeps native code only for what tools do badly:
 | **Active, confirm-first probes**: SQLi, SSTI, LFI, open-redirect, SSRF, CRLF, CMDi, NoSQLi | |
 | **403/401 access-control bypass** (path + header tricks) | |
 | XXE · host-header injection · GraphQL · JWT · sub-domain takeover | |
+| **Sensitive-data disclosure**: stack traces, debug mode, dir listing, private keys, PII | |
+| **JS intelligence**: mine JS for hidden API endpoints + referenced buckets | |
+| **Source-map exposure** (+ secret mining of `sourcesContent`) | |
 | **Content discovery** (native brute; ffuf when present) | |
 | **Version-aware CVE fingerprint** + CISA KEV | |
 | Param surface map, correlation, dedup, reporting | |
