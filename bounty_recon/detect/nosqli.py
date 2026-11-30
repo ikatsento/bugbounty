@@ -42,12 +42,16 @@ def run(target: str, result=None) -> list[Finding]:
             # ignore error / dead responses — a 5xx or a failed fetch is not signal
             if st == 0 or st >= 500:
                 continue
-            # (a) status flip from an error/denial to a success-ish code
+            # (a) status flip from a denial to a success — the operator may have
+            #     bypassed a filter (classic auth-bypass signal).
             status_flip = (st != base_status
                            and st in (200, 201, 302)
-                           and base_status in (400, 401, 403, 404, 500))
-            # (b) materially different body length vs baseline (conservative margin)
-            len_delta = (base_len > 0
+                           and base_status in (400, 401, 403, 404, 429))
+            # (b) materially different body between two SUCCESSFUL responses.
+            #     A probe that returns 4xx is the server REJECTING the malformed
+            #     parameter (input validation) — that is the OPPOSITE of injection,
+            #     so a baseline-200 -> probe-403 must NOT be reported.
+            len_delta = (st < 400 and base_status < 400 and base_len > 0
                          and abs(inj_len - base_len) > max(200, base_len * 0.5))
             if status_flip or len_delta:
                 how = (f"HTTP {base_status}→{st}" if status_flip

@@ -247,6 +247,38 @@ def _fingerprint_hit(check: dict, text: str):
     return None
 
 
+def _looks_like_html(body: bytes) -> bool:
+    head = body[:256].lstrip().lower()
+    return head.startswith(b"<!doctype html") or head.startswith(b"<html")
+
+
+def _confirm_exposure_paths(base: str, check: dict):
+    """Probe a check's declared paths; return (url, snippet, token) only if one
+    is genuinely exposed. Guards against SPA/catch-all 200s: the endpoint must
+    return a NON-HTML 200 whose body matches a product token. A single-page app
+    that serves its index for any path (and thus echoes words like 'spring')
+    is rejected, which is what kills the homepage-keyword false positive.
+    """
+    for path in check.get("paths", []):
+        url = base.rstrip("/") + path
+        try:
+            st, hdrs, body = http_get(url, timeout=8)
+        except Exception:
+            continue
+        if st != 200 or not body or _looks_like_html(body):
+            continue
+        h = norm_headers(hdrs)
+        if "text/html" in (h.get("content-type", "") or "").lower():
+            continue
+        txt = body[:8000].decode("utf-8", errors="replace").lower()
+        if _ERROR_BODY_RE.search(txt):
+            continue
+        tok = _fingerprint_hit(check, txt)
+        if tok:
+            return url, txt[:160].replace("\n", " ").strip(), tok
+    return None
+
+
 def run(target: str, result=None) -> list[Finding]:
     """Fingerprint known-vulnerable products on *target* and emit Findings.
 
@@ -318,6 +350,31 @@ def run(target: str, result=None) -> list[Finding]:
         # (A) exposure / info entries (ranges None, or non-CVE marker): the
         #     fingerprint IS the finding. No version claim is made.
         if ranges is None or not is_cve:
+            # If the entry asserts an exposed ENDPOINT (declares paths), we must
+            # confirm it by actually fetching one of those paths — a homepage
+            # keyword match is NOT evidence that /actuator/env is exposed.
+            if check.get("paths"):
+                confirmed = _confirm_exposure_paths(base, check)
+                if not confirmed:
+                    continue
+                ep_url, ep_snippet, ep_tok = confirmed
+                findings.append(Finding(
+                    severity=check["severity"],
+                    title=(f"{product} exposed" if not is_cve else f"{product} — {cid}")
+                          + (" [KEV]" if kev else ""),
+                    target=ep_url,
+                    confidence="confirmed",
+                    detector="detect.cve",
+                    evidence=(f"Endpoint {ep_url} returned a non-HTML HTTP 200 matching "
+                              f"'{ep_tok}'.{kev_note} Body: {ep_snippet[:120]}"),
+                    description=check.get("detail", ""),
+                    remediation=check["remediation"],
+                    references=_refs(),
+                    tags=_tags(check.get("category", "exposure")),
+                    raw={"cve": cid, "product": product, "kev": kev, "endpoint": ep_url},
+                ))
+                continue
+            # No paths declared: header/marker fingerprint only (firm).
             title = f"{product} — {cid}" if is_cve else f"{product} exposed"
             if kev:
                 title += " [KEV]"
