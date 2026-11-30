@@ -95,8 +95,10 @@ def run(target: str, result=None) -> list[Finding]:
             ))
             break   # one confirmed endpoint is enough
 
-        # Optional, conservative: parser reachable but no file read.
-        if _XML_ERROR_RE.search(text):
+        # Optional, conservative: parser reachable but no file read. Only when the
+        # endpoint actually PROCESSED the XML (200/500) — a 401/403 is the server
+        # rejecting the request, not an XML parser erroring, so it is NOT a signal.
+        if status in (200, 500) and _XML_ERROR_RE.search(text):
             findings.append(Finding(
                 severity="Low",
                 title="XML parser reachable (XXE surface)",

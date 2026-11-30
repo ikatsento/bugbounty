@@ -201,10 +201,10 @@ def run_scan(cfg: ScanConfig, sc: _scope.Scope) -> ScanResult:
                     pass
             _log(cfg, f"    CVE: {len(result.findings) - before} finding(s)/lead(s)")
 
-        # 4c-i. Active per-URL detectors (403 bypass) over discovered URLs.
+        # 4c-i. Active per-URL detectors (403 bypass, host-header, XXE) over URLs.
         if cfg.active and probe_urls:
-            before = len(result.findings)
             for name, fn in ACTIVE_URL_DETECTORS.items():
+                before = len(result.findings)
                 for url in probe_urls[: cfg.max_active_urls]:
                     try:
                         for f in fn(url, result):
@@ -213,8 +213,9 @@ def run_scan(cfg: ScanConfig, sc: _scope.Scope) -> ScanResult:
                         raise
                     except Exception:
                         pass
-            if len(result.findings) > before:
-                _log(cfg, f"    access-control: {len(result.findings) - before} finding(s)")
+                added = len(result.findings) - before
+                if added:
+                    _log(cfg, f"    {name}: {added} finding(s)")
 
         # 4c-ii. Active injection detectors over parameterized URLs.
         if cfg.active and param_urls:

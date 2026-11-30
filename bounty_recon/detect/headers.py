@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from bounty_recon.core.http import http_get
 from bounty_recon.core.models import Finding
 
@@ -25,6 +27,10 @@ def run(target: str, result=None) -> list[Finding]:
     except Exception:
         return findings
     h = _norm(hdrs)
+    # Header posture is an ORIGIN-level policy — anchor findings to the origin so
+    # they dedup to one per host instead of once per discovered path.
+    p = urlsplit(target)
+    target = f"{p.scheme}://{p.netloc}" if p.scheme and p.netloc else target
 
     for hdr, (sev, impact, cwe) in REQUIRED_HEADERS.items():
         if not h.get(hdr):

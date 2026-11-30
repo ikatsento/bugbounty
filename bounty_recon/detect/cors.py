@@ -80,7 +80,7 @@ def run(target: str, result=None, test_origins: list[str] | None = None) -> list
             sev, conf = "Low", "firm"
         findings.append(Finding(
             severity=sev, title="CORS reflects arbitrary origin",
-            target=target, confidence=conf, detector="detect.cors",
+            target=own, confidence=conf, detector="detect.cors",
             evidence=f"ACAO reflects: {origins_list} | ACAC:{creds} | body≈{body_len}B. {note}",
             remediation="Allowlist exact origins; never reflect Origin with Allow-Credentials:true.",
             cwe="CWE-942", tags=["cors", "misconfig"]))
@@ -88,7 +88,7 @@ def run(target: str, result=None, test_origins: list[str] | None = None) -> list
     if null_creds:
         findings.append(Finding(
             severity="High", title="CORS allows 'null' origin with credentials",
-            target=target, confidence="tentative", detector="detect.cors",
+            target=own, confidence="tentative", detector="detect.cors",
             evidence="ACAO: null | ACAC: true — exploitable from a sandboxed iframe. "
                      "Requires this endpoint to return sensitive/credentialed data.",
             remediation="Never allow the 'null' origin with credentials.",
@@ -97,7 +97,7 @@ def run(target: str, result=None, test_origins: list[str] | None = None) -> list
     if wildcard:
         findings.append(Finding(
             severity="Info", title="CORS wildcard origin",
-            target=target, confidence="firm", detector="detect.cors",
+            target=own, confidence="firm", detector="detect.cors",
             evidence=f"ACAO: * (credentials:{wildcard_creds}). Safe for truly public data; "
                      "report only if it fronts sensitive data.",
             remediation="Scope CORS to specific origins if the resource is not public.",

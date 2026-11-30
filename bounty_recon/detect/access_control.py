@@ -85,13 +85,28 @@ def _path_bypass_variants(path: str) -> list[str]:
     return out
 
 
-def _is_bypass(status: int, body: bytes, base_body: bytes) -> bool:
-    """A 200 counts as a real bypass only if it is distinct, non-error content."""
+def _similar(a: bytes, b: bytes) -> bool:
+    """True if two bodies are the same or near-identical in size (same template)."""
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    return abs(la - lb) <= max(64, int(0.03 * max(la, lb)))
+
+
+def _is_bypass(status: int, body: bytes, base_body: bytes,
+               catch_all: bytes | None = None) -> bool:
+    """A 200 counts as a real bypass only if it is distinct, non-error content —
+    and NOT the site's generic homepage/catch-all (the edge/SPA false positive:
+    a CDN that serves its 200 app-shell for every path)."""
     if status != 200:
         return False
     if not body or len(body) <= 150:            # tiny stub / empty = not real access
         return False
     if base_body is not None and body == base_body:   # identical to denied page
+        return False
+    if catch_all is not None and _similar(body, catch_all):   # SPA/edge app-shell
         return False
     if looks_like_access_denied(body.decode("utf-8", "replace")):
         return False
@@ -117,6 +132,16 @@ def run(target: str, result=None) -> list[Finding]:
     origin = f"{parts.scheme}://{parts.netloc}"
     path = parts.path or "/"
 
+    # Learn the site's generic homepage/catch-all body so an edge/SPA that serves
+    # a 200 app-shell for every path can't masquerade as a bypass.
+    catch_all = None
+    try:
+        cs, _, cb = http_get(origin + "/", follow=True, timeout=8)
+        if cs == 200:
+            catch_all = cb
+    except Exception:
+        catch_all = None
+
     # 2) Path-normalisation variants.
     for vp in _path_bypass_variants(path):
         variant_url = origin + vp
@@ -124,7 +149,7 @@ def run(target: str, result=None) -> list[Finding]:
             status, _, body = http_get(variant_url, follow=False, timeout=8)
         except Exception:
             continue
-        if _is_bypass(status, body, base_body):
+        if _is_bypass(status, body, base_body, catch_all):
             findings.append(Finding(
                 severity="High",
                 title="Access-control bypass via path normalisation",
@@ -147,7 +172,7 @@ def run(target: str, result=None) -> list[Finding]:
             status, _, body = http_get(target, headers=hdrs, follow=False, timeout=8)
         except Exception:
             continue
-        if _is_bypass(status, body, base_body):
+        if _is_bypass(status, body, base_body, catch_all):
             label = ", ".join(f"{k}: {v}" for k, v in hdrs.items())
             findings.append(Finding(
                 severity="High",
