@@ -85,6 +85,10 @@ def run(target: str, result=None, paths: list[str] | None = None) -> list[Findin
         if not res:
             continue
         url, path, status, size, ctype = res
+        # Benign public files (robots.txt, sitemap.xml, security.txt, openid
+        # discovery) are MEANT to be reachable — reporting them is pure noise.
+        if path in BENIGN_PATHS:
+            continue
         sev = _grade(path)
         findings.append(Finding(
             severity=sev,

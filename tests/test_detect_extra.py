@@ -52,6 +52,18 @@ def test_exposure_ignores_html_index():
     assert not exposures._looks_like_app_page(b"DB_PASSWORD=x", "text/plain")
 
 
+def test_exposure_skips_benign_public_files(monkeypatch):
+    # Every probed path returns a real non-HTML 200 body.
+    def fake_get(url, follow=True, timeout=8, **kw):
+        return 200, {"content-type": "text/plain"}, b"DB_PASSWORD=secret\n"
+
+    monkeypatch.setattr(exposures, "http_get", fake_get)
+    fs = exposures.run("https://example.com", paths=["/robots.txt", "/.env"])
+    titles = [f.title for f in fs]
+    assert any("/.env" in t for t in titles)          # real exposure reported
+    assert not any("/robots.txt" in t for t in titles)  # benign file skipped
+
+
 # ---- dalfox parse ---------------------------------------------------------
 def test_dalfox_verified_is_confirmed_high():
     f = _finding_from_dalfox({"data": "https://x.example.com/?q=1",
