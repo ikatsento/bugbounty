@@ -56,16 +56,30 @@ def run_arjun(urls: list[str], method: str = "GET",
     param_urls: set[str] = set()
     try:
         subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        with open(out_path, encoding="utf-8") as fh:
-            data = json.load(fh)
-        # Arjun maps url -> {"params": [...], "method": ...} (shape varies by version)
-        for url, info in (data.items() if isinstance(data, dict) else []):
-            params = info.get("params") if isinstance(info, dict) else info
-            if params and _in_scope(url):
+        meta["ran"] = True
+        # Arjun writes the file only when it finds params; empty/absent = 0 found.
+        try:
+            raw = open(out_path, encoding="utf-8").read().strip()
+        except OSError:
+            raw = ""
+        if not raw:
+            meta["found"] = 0
+            return [], meta
+        data = json.loads(raw)
+        # Shape varies by version: {url: {"params":[...]}} or {url: [params]} or
+        # a list of {"url":..., "params":[...]}.
+        items = (data.items() if isinstance(data, dict)
+                 else [(d.get("url"), d) for d in data if isinstance(d, dict)])
+        for url, info in items:
+            if isinstance(info, dict):
+                params = info.get("params") or info.get("parameters")
+            else:
+                params = info
+            if url and params and _in_scope(url):
                 param_urls.add(_with_params(url, list(params)))
-        meta.update(ran=True, found=len(param_urls))
+        meta["found"] = len(param_urls)
     except subprocess.TimeoutExpired:
         meta.update(ran=True, reason="timeout")
     except Exception as e:  # noqa: BLE001
-        meta.update(reason=f"error: {e}")
+        meta.update(reason=f"parse: {e}")
     return sorted(param_urls), meta

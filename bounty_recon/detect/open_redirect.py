@@ -26,14 +26,35 @@ _META_REFRESH = re.compile(
 )
 
 
+def _dest_host(loc: str) -> str:
+    """The host a browser would actually navigate to for a Location value.
+
+    Handles the real open-redirect bypass forms (protocol-relative ``//evil``,
+    backslash ``/\\evil``, scheme-without-slashes ``https:evil``, userinfo
+    ``@evil``, ``%2f`` path tricks) WITHOUT the substring false positive where
+    the host only appears inside a query param (``/login?callbackUrl=...evil``).
+    """
+    v = (loc or "").strip().replace("\\", "/")
+    # scheme with no "//" (https:evil.com) -> //evil.com
+    m = re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:(?!//)(.*)$", v)
+    if m:
+        v = "//" + m.group(1).lstrip("/")
+    if v.startswith("/"):                 # //evil, /\evil->//evil, \/\/evil->//evil
+        v = re.sub(r"^/+", "//", v)
+    if "//" not in v:
+        v = "//" + v
+    netloc = urlsplit(v).netloc.lower()
+    netloc = netloc.split("@")[-1].split(":")[0]      # strip userinfo + port
+    netloc = re.split(r"[/?#%]", netloc)[0]            # authority ends at these
+    return netloc
+
+
 def _redirects_to_evil(status: int, headers: dict, body: bytes) -> str | None:
     h = {k.lower(): v for k, v in headers.items()}
     loc = h.get("location", "")
-    if loc:
-        host = urlsplit(loc if "//" in loc else "//" + loc.lstrip("/\\")).netloc.lower()
-        if host == _EVIL_HOST or host.endswith("." + _EVIL_HOST) or host.endswith("@" + _EVIL_HOST):
-            return f"Location: {loc}"
-        if _EVIL_HOST in loc.lower() and status in (301, 302, 303, 307, 308):
+    if loc and status in (301, 302, 303, 307, 308):
+        host = _dest_host(loc)
+        if host == _EVIL_HOST or host.endswith("." + _EVIL_HOST):
             return f"Location: {loc}"
     if status == 200 and body:
         text = body[:20000].decode("utf-8", "replace")

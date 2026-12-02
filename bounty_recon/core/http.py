@@ -36,6 +36,8 @@ HTTP_CFG = {
     "timeout": TIMEOUT,
     "active": False,    # gate for intrusive probes
     "verbose": False,
+    "auth_headers": {},   # session A headers attached to EVERY request
+    "auth_headers_b": {}, # session B — used only by the BOLA/IDOR two-identity test
 }
 
 
@@ -70,7 +72,8 @@ _CLIENT_LOCK = threading.Lock()
 
 
 def configure(threads=None, rate=None, retries=None, timeout=None,
-              active=None, verbose=None) -> None:
+              active=None, verbose=None, auth_headers=None,
+              auth_headers_b=None) -> None:
     global _RL
     if threads is not None:
         HTTP_CFG["threads"] = max(1, int(threads))
@@ -84,6 +87,10 @@ def configure(threads=None, rate=None, retries=None, timeout=None,
         HTTP_CFG["active"] = bool(active)
     if verbose is not None:
         HTTP_CFG["verbose"] = bool(verbose)
+    if auth_headers is not None:
+        HTTP_CFG["auth_headers"] = dict(auth_headers)
+    if auth_headers_b is not None:
+        HTTP_CFG["auth_headers_b"] = dict(auth_headers_b)
     _RL = _RateLimiter(HTTP_CFG["rate"])
 
 
@@ -127,8 +134,9 @@ def http_get(url: str, headers: dict | None = None, follow: bool = True,
     _scope.guard(url)                       # <-- enforcement choke-point
     timeout = timeout or HTTP_CFG["timeout"]
     h = dict(BROWSER_HEADERS)
+    h.update(HTTP_CFG.get("auth_headers") or {})   # session (Cookie/Authorization/…)
     if headers:
-        h.update(headers)
+        h.update(headers)                           # per-call headers win
     attempts = HTTP_CFG["retries"] + 1
     last_err = None
 

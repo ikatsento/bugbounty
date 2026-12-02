@@ -24,6 +24,18 @@ from bounty_recon.report import (
 )
 
 
+def _parse_headers(header_list, cookie) -> dict:
+    """Build a header dict from repeated 'K: V' strings + an optional Cookie."""
+    out: dict[str, str] = {}
+    for item in (header_list or []):
+        if ":" in item:
+            k, _, v = item.partition(":")
+            out[k.strip()] = v.strip()
+    if cookie:
+        out["Cookie"] = cookie
+    return out
+
+
 def _build_scope(args) -> _scope.Scope:
     if args.scope:
         sc = _scope.Scope.from_file(args.scope)
@@ -107,6 +119,16 @@ def build_parser() -> argparse.ArgumentParser:
     rg.add_argument("--threads", type=int, default=20)
     rg.add_argument("--rate", type=float, default=0.0, help="global req/s cap (0=unlimited)")
 
+    ag = p.add_argument_group("authenticated session (unlocks auth-gated surface + BOLA)")
+    ag.add_argument("--cookie", metavar="STR",
+                    help="Cookie header attached to EVERY request (your logged-in session)")
+    ag.add_argument("--header", "-H", action="append", metavar="K:V",
+                    help="extra header on every request, e.g. 'Authorization: Bearer ...' (repeatable)")
+    ag.add_argument("--cookie-b", metavar="STR",
+                    help="a SECOND identity's Cookie — enables two-session BOLA confirmation")
+    ag.add_argument("--header-b", action="append", metavar="K:V",
+                    help="a second identity's header (repeatable); use with the IDOR/BOLA test")
+
     og = p.add_argument_group("output")
     og.add_argument("-o", "--out", metavar="PREFIX", help="write PREFIX.{md,json,sarif}")
     og.add_argument("--format", choices=["md", "json", "sarif"], default="md",
@@ -150,7 +172,16 @@ def main(argv: list[str] | None = None) -> int:
               f"({sc.reason(target)}).", file=sys.stderr)
         return 2
 
-    configure_http(threads=args.threads, rate=args.rate)
+    auth_a = _parse_headers(args.header, args.cookie)
+    auth_b = _parse_headers(args.header_b, args.cookie_b)
+    configure_http(threads=args.threads, rate=args.rate,
+                   auth_headers=auth_a, auth_headers_b=auth_b)
+    if auth_a:
+        print(f"[i] authenticated session active ({len(auth_a)} header(s) on every "
+              f"request).", file=sys.stderr)
+    if auth_b:
+        print("[i] second identity configured — two-session BOLA confirmation enabled.",
+              file=sys.stderr)
 
     # Parse any supplied raw HTTP requests (POST/JSON body SQLi surface).
     post_targets = []
