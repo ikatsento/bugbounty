@@ -10,7 +10,7 @@ _SECRET = (b"<html><body><h1>Admin Dashboard</h1>"
 
 
 def test_bypass_via_header_x_original_url(monkeypatch):
-    def fake_get(url, headers=None, follow=True, timeout=None, method="GET", body=None):
+    def fake_get(url, headers=None, follow=True, timeout=None, method="GET", body=None, no_auth=False):
         if headers and "X-Original-URL" in headers:
             return 200, {}, _SECRET
         return 403, {}, _DENIED
@@ -29,7 +29,7 @@ def test_bypass_via_header_x_original_url(monkeypatch):
 
 
 def test_bypass_via_trailing_slash_path(monkeypatch):
-    def fake_get(url, headers=None, follow=True, timeout=None, method="GET", body=None):
+    def fake_get(url, headers=None, follow=True, timeout=None, method="GET", body=None, no_auth=False):
         # No header spoof reaches this fake; distinguish purely by URL.
         if url.endswith("/admin/"):
             return 200, {}, _SECRET
@@ -52,7 +52,7 @@ def test_no_finding_when_baseline_not_denied(monkeypatch):
     # Baseline is a normal 200 page -> nothing to bypass.
     monkeypatch.setattr(access_control, "http_get",
                         lambda url, headers=None, follow=True, timeout=None,
-                        method="GET", body=None: (200, {}, _SECRET))
+                        method="GET", body=None, no_auth=False: (200, {}, _SECRET))
     assert access_control.run("https://x.com/admin") == []
 
 
@@ -60,5 +60,5 @@ def test_no_finding_when_all_variants_denied(monkeypatch):
     # Baseline 403 and every variant also 403 -> no bypass.
     monkeypatch.setattr(access_control, "http_get",
                         lambda url, headers=None, follow=True, timeout=None,
-                        method="GET", body=None: (403, {}, _DENIED))
+                        method="GET", body=None, no_auth=False: (403, {}, _DENIED))
     assert access_control.run("https://x.com/admin") == []

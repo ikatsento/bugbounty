@@ -125,16 +125,24 @@ def close_client() -> None:
 
 
 def http_get(url: str, headers: dict | None = None, follow: bool = True,
-             timeout: int | None = None, method: str = "GET", body=None):
+             timeout: int | None = None, method: str = "GET", body=None,
+             no_auth: bool = False):
     """Scope-gated HTTP request. Returns (status, headers_dict, body_bytes).
 
     Raises :class:`bounty_recon.scope.ScopeError` if an active scope forbids the
     target, and ConnectionError on unrecoverable network failure.
+
+    The configured session (``auth_headers``) is attached to every request so
+    the scan can reach authenticated surface. Pass ``no_auth=True`` for a
+    deliberately anonymous request — detectors that answer "can an attacker with
+    NO session reach this?" (api_exposure, access_control) must use it, otherwise
+    an injected cookie turns a 401 into a 200 and manufactures a false positive.
     """
     _scope.guard(url)                       # <-- enforcement choke-point
     timeout = timeout or HTTP_CFG["timeout"]
     h = dict(BROWSER_HEADERS)
-    h.update(HTTP_CFG.get("auth_headers") or {})   # session (Cookie/Authorization/…)
+    if not no_auth:
+        h.update(HTTP_CFG.get("auth_headers") or {})   # session (Cookie/Authorization/…)
     if headers:
         h.update(headers)                           # per-call headers win
     attempts = HTTP_CFG["retries"] + 1

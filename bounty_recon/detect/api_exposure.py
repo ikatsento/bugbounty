@@ -78,7 +78,9 @@ def run(target: str, result=None) -> list[Finding]:
         return findings
 
     try:
-        status, hdrs, body = http_get(target, follow=False, timeout=8)
+        # no_auth: this probe's entire claim is "reachable with NO session", so
+        # it must never carry the configured --login cookie.
+        status, hdrs, body = http_get(target, follow=False, timeout=8, no_auth=True)
     except Exception:
         return findings
 

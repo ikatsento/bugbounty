@@ -118,7 +118,7 @@ def run(target: str, result=None) -> list[Finding]:
 
     # 1) Baseline: only proceed if the target is currently access-denied.
     try:
-        base_status, _, base_body = http_get(target, follow=False, timeout=8)
+        base_status, _, base_body = http_get(target, follow=False, timeout=8, no_auth=True)
     except Exception:
         return findings
 
@@ -136,7 +136,7 @@ def run(target: str, result=None) -> list[Finding]:
     # a 200 app-shell for every path can't masquerade as a bypass.
     catch_all = None
     try:
-        cs, _, cb = http_get(origin + "/", follow=True, timeout=8)
+        cs, _, cb = http_get(origin + "/", follow=True, timeout=8, no_auth=True)
         if cs == 200:
             catch_all = cb
     except Exception:
@@ -146,7 +146,7 @@ def run(target: str, result=None) -> list[Finding]:
     for vp in _path_bypass_variants(path):
         variant_url = origin + vp
         try:
-            status, _, body = http_get(variant_url, follow=False, timeout=8)
+            status, _, body = http_get(variant_url, follow=False, timeout=8, no_auth=True)
         except Exception:
             continue
         if _is_bypass(status, body, base_body, catch_all):
@@ -169,7 +169,7 @@ def run(target: str, result=None) -> list[Finding]:
     for hdr_set in _HEADER_BYPASS_SETS:
         hdrs = {k: (path if v is None else v) for k, v in hdr_set.items()}
         try:
-            status, _, body = http_get(target, headers=hdrs, follow=False, timeout=8)
+            status, _, body = http_get(target, headers=hdrs, follow=False, timeout=8, no_auth=True)
         except Exception:
             continue
         if _is_bypass(status, body, base_body, catch_all):

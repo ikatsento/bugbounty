@@ -51,3 +51,19 @@ def test_non_api_url_is_skipped(monkeypatch):
     monkeypatch.setattr(ax, "http_get", boom)
     assert ax.run("https://x.com/assets/logo.png") == []
     assert ax.run("https://x.com/") == []
+
+
+def test_probe_is_always_anonymous(monkeypatch):
+    # Regression: with a --login session configured, the "unauthenticated"
+    # probe must still send NO cookie, i.e. call http_get(no_auth=True).
+    # Otherwise an injected session turns a 401 into a 200 -> false positive.
+    seen = {}
+
+    def fake_get(url, follow=True, timeout=8, no_auth=False, **kw):
+        seen["no_auth"] = no_auth
+        return 401, {"content-type": "application/json"}, b'{"error":"unauthenticated"}'
+
+    monkeypatch.setattr(ax, "http_get", fake_get)
+    fs = ax.run("https://x.com/api/memory")
+    assert seen.get("no_auth") is True          # probed anonymously
+    assert fs == []                             # 401 -> correctly no finding

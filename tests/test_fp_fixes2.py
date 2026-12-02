@@ -57,7 +57,8 @@ def test_access_control_confirms_real_bypass(monkeypatch):
     homepage = b"<html>home</html>"
     secret = b"SECRET ADMIN DASHBOARD " * 20
 
-    def fake_get(url, headers=None, follow=True, timeout=None, method="GET", body=None):
+    def fake_get(url, headers=None, follow=True, timeout=None, method="GET",
+                 body=None, no_auth=False):
         if url == "https://ex.com/" :
             return 200, {}, homepage
         if url == "https://ex.com/admin" and not headers:
