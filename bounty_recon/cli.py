@@ -13,6 +13,7 @@ from pathlib import Path
 
 from bounty_recon import VERSION, scope as _scope
 from bounty_recon.core.http import configure as configure_http
+from bounty_recon.core.rawreq import parse_raw_request
 from bounty_recon.orchestrate.tools import audit_tools
 from bounty_recon.pipeline import ScanConfig, run_scan
 from bounty_recon.report import (
@@ -86,6 +87,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "(repeatable) — reaches AUTHENTICATED surface")
     rg.add_argument("--urls", action="append", metavar="FILE",
                     help="import URLs from a plain list, one per line (repeatable)")
+    rg.add_argument("--request-file", action="append", metavar="FILE",
+                    help="raw HTTP request file (Burp 'Copy to file') to test for "
+                         "POST/JSON body SQLi — reaches login/auth params that URL "
+                         "crawling never sees. Needs --active to send payloads. (repeatable)")
     rg.add_argument("--max-hosts", type=int, default=25, help="cap live hosts scanned")
     rg.add_argument("--threads", type=int, default=20)
     rg.add_argument("--rate", type=float, default=0.0, help="global req/s cap (0=unlimited)")
@@ -135,6 +140,24 @@ def main(argv: list[str] | None = None) -> int:
 
     configure_http(threads=args.threads, rate=args.rate)
 
+    # Parse any supplied raw HTTP requests (POST/JSON body SQLi surface).
+    post_targets = []
+    for rf in (args.request_file or []):
+        try:
+            req = parse_raw_request(Path(rf).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            print(f"error: --request-file {rf!r}: {e}", file=sys.stderr)
+            return 2
+        host = _scope._host_of(req["url"])
+        if host and not sc.allows(host):
+            print(f"error: request-file {rf!r} host {host!r} is not in scope "
+                  f"({sc.reason(host)}).", file=sys.stderr)
+            return 2
+        post_targets.append(req)
+    if post_targets and not (args.active or args.all):
+        print("[i] --request-file supplied but not --active: body-SQLi payloads "
+              "will NOT be sent. Add --active to test them.", file=sys.stderr)
+
     # --all is the one-touch switch: full recon + every detector + nuclei + files.
     out_prefix = args.out or (target if args.all else None)
 
@@ -149,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
         content=args.content or args.all,
         run_sqlmap=args.sqlmap or args.all,
         import_files=(args.burp or []) + (args.urls or []),
+        post_targets=post_targets,
         max_hosts=args.max_hosts,
         log=lambda m: print(m, file=sys.stderr),
     )

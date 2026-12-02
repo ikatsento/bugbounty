@@ -12,6 +12,7 @@ header, a statistically-confirmed time delay).
 from __future__ import annotations
 
 import base64
+import json as _json
 import math
 import random
 import re
@@ -168,3 +169,131 @@ def candidate_params(url: str, vuln_class: str) -> list[str]:
     """Params of *url* that classify as *vuln_class* (falls back to all params)."""
     classified = classify_url(url).get(vuln_class, [])
     return classified or params_of(url)
+
+
+# ----- request-body primitives ---------------------------------------------
+# GET-query detectors mutate the URL; these let the same confirm-first logic
+# run against POST/PUT bodies (form-urlencoded or JSON) — the surface where
+# login/auth and JSON-API params actually live.
+
+FORM_CT = "application/x-www-form-urlencoded"
+JSON_CT = "application/json"
+
+
+def body_kind(content_type: str | None, body: str | None) -> str:
+    """Classify a request body as 'json' or 'form'.
+
+    Prefers the Content-Type; falls back to sniffing a JSON object/array so a
+    pasted request without an explicit header still works.
+    """
+    ct = (content_type or "").lower()
+    if "json" in ct:
+        return "json"
+    if "form-urlencoded" in ct:
+        return "form"
+    b = (body or "").strip()
+    if b[:1] in ("{", "["):
+        try:
+            _json.loads(b)
+            return "json"
+        except Exception:
+            pass
+    return "form"
+
+
+def _json_tokens(path: str) -> list:
+    """Split a flattened JSON path (``a.b[0].c``) into keys/indices."""
+    toks: list = []
+    for part in path.split("."):
+        m = re.match(r"^([^\[]*)(.*)$", part)
+        name, rest = m.group(1), m.group(2)
+        if name:
+            toks.append(name)
+        for idx in re.findall(r"\[(\d+)\]", rest):
+            toks.append(int(idx))
+    return toks
+
+
+def _flatten_json_keys(obj, prefix: str = "") -> list[str]:
+    out: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            path = f"{prefix}.{k}" if prefix else str(k)
+            if isinstance(v, (dict, list)) and v:
+                out += _flatten_json_keys(v, path)
+            else:
+                out.append(path)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            path = f"{prefix}[{i}]"
+            if isinstance(v, (dict, list)) and v:
+                out += _flatten_json_keys(v, path)
+            else:
+                out.append(path)
+    return out
+
+
+def body_params(body: str | None, kind: str) -> list[str]:
+    """Names of the injectable params in *body* (dotted paths for JSON)."""
+    if not body:
+        return []
+    if kind == "json":
+        try:
+            obj = _json.loads(body)
+        except Exception:
+            return []
+        return _flatten_json_keys(obj)
+    return [k for k, _ in parse_qsl(body, keep_blank_values=True)]
+
+
+def set_body_param(body: str | None, param: str, value: str, kind: str) -> str:
+    """Return *body* with *param* set to *value* (form or JSON)."""
+    if kind == "json":
+        try:
+            obj = _json.loads(body or "{}")
+        except Exception:
+            obj = {}
+        toks = _json_tokens(param)
+        if toks:
+            cur = obj
+            try:
+                for t in toks[:-1]:
+                    cur = cur[t]
+                cur[toks[-1]] = value
+            except (KeyError, IndexError, TypeError):
+                obj[param] = value  # best-effort: drop the value in at top level
+        return _json.dumps(obj)
+    q = parse_qsl(body or "", keep_blank_values=True)
+    out, replaced = [], False
+    for k, v in q:
+        if k == param:
+            out.append((k, value))
+            replaced = True
+        else:
+            out.append((k, v))
+    if not replaced:
+        out.append((param, value))
+    return urlencode(out, safe="*()[]{}/:@!$'")
+
+
+def _time_request_req(url: str, method: str, headers, body) -> float:
+    t0 = time.monotonic()
+    try:
+        http_get(url, headers=headers, method=method, body=body, timeout=20, follow=False)
+    except Exception:
+        return float("inf")
+    return time.monotonic() - t0
+
+
+def confirm_time_based_req(url: str, method: str, headers, base_body: str,
+                           probe_body: str, delay: int = 5, samples: int = 4) -> bool:
+    """Body-aware twin of :func:`confirm_time_based` for POST/PUT injection."""
+    base_t, probe_t = [], []
+    for _ in range(samples):
+        base_t.append(_time_request_req(url, method, headers, base_body))
+        probe_t.append(_time_request_req(url, method, headers, probe_body))
+    if any(math.isinf(x) for x in probe_t):
+        return False
+    if statistics.mean(probe_t) - statistics.mean(base_t) < (delay * 0.6):
+        return False
+    return welch_t(base_t, probe_t) > 3.0
