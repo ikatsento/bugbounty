@@ -56,3 +56,29 @@ def test_no_auth_strips_session(fake_client):
 def test_per_call_header_still_wins_with_auth(fake_client):
     H.http_get("https://x.com/api/thing", headers={"Cookie": "override=1"})
     assert fake_client.last_headers.get("Cookie") == "override=1"
+
+
+def test_no_store_cookie_jar_never_stores_set_cookie():
+    # The real false-positive: an authenticated response rotates the session via
+    # Set-Cookie; a normal jar stores it and auto-attaches it to a later no_auth
+    # probe. The no-store jar must drop it so later requests stay anonymous.
+    import httpx
+
+    if not H.HAS_HTTPX:
+        import pytest
+        pytest.skip("httpx not installed")
+
+    req = httpx.Request("GET", "https://x.com/api/memory")
+    resp = httpx.Response(
+        200, request=req,
+        headers=[("set-cookie",
+                  "__Secure-authjs.session-token=ROTATED; Path=/; Secure; HttpOnly")],
+    )
+
+    normal = httpx.Cookies()
+    normal.extract_cookies(resp)
+    assert "__Secure-authjs.session-token" in normal          # control: normal stores
+
+    jar = H._NoStoreCookies()
+    jar.extract_cookies(resp)
+    assert list(jar.keys()) == []                             # no-store drops it

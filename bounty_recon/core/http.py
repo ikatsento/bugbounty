@@ -71,6 +71,25 @@ _CLIENT = None
 _CLIENT_LOCK = threading.Lock()
 
 
+if HAS_HTTPX:
+    class _NoStoreCookies(httpx.Cookies):
+        """A cookie jar that never stores server Set-Cookie headers.
+
+        The scanner controls authentication explicitly: the configured session
+        is attached as a ``Cookie`` header on each request (unless ``no_auth``).
+        If the shared client kept a normal jar, a ``Set-Cookie`` from an
+        authenticated response (NextAuth and friends rotate the session token on
+        every request) would be stored and then AUTO-ATTACHED to later requests —
+        including a ``no_auth`` probe — silently re-authenticating it and turning
+        a protected 401 into a 200. That is the false-positive we must not allow,
+        so storage is a no-op and every request carries only what we set.
+        """
+        def extract_cookies(self, response) -> None:  # noqa: D102
+            return None
+else:  # pragma: no cover
+    _NoStoreCookies = None
+
+
 def configure(threads=None, rate=None, retries=None, timeout=None,
               active=None, verbose=None, auth_headers=None,
               auth_headers_b=None) -> None:
@@ -107,10 +126,12 @@ def _get_client():
                 )
                 try:
                     _CLIENT = httpx.Client(http2=True, verify=True, limits=limits,
-                                           trust_env=False, headers=BROWSER_HEADERS)
+                                           trust_env=False, headers=BROWSER_HEADERS,
+                                           cookies=_NoStoreCookies())
                 except Exception:
                     _CLIENT = httpx.Client(http2=False, verify=True, limits=limits,
-                                           trust_env=False, headers=BROWSER_HEADERS)
+                                           trust_env=False, headers=BROWSER_HEADERS,
+                                           cookies=_NoStoreCookies())
     return _CLIENT
 
 
