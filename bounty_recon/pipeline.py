@@ -55,6 +55,7 @@ class ScanConfig:
     run_jsluice: bool = False     # deep JS mining (endpoints + secrets)
     run_arjun: bool = False       # hidden HTTP param discovery
     run_kiterunner: bool = False  # API route brute-force
+    kiterunner_timeout: int = 300  # per-run cap for kiterunner (seconds)
     run_trufflehog: bool = False  # verified secret scanning of JS
     import_files: list = field(default_factory=list)  # Burp XML / URL-list files
     post_targets: list = field(default_factory=list)  # request dicts (POST/JSON body SQLi)
@@ -236,10 +237,14 @@ def run_scan(cfg: ScanConfig, sc: _scope.Scope) -> ScanResult:
             _log(cfg, f"[*] jsluice: {meta.get('reason') or f'{len(eps)} endpoint(s), {len(secrets)} secret(s)'}")
 
         if cfg.run_kiterunner and live_urls:
-            routes, meta = run_kiterunner(live_urls)
+            _log(cfg, f"[*] kiterunner: brute-forcing API routes on {len(live_urls)} "
+                      f"host(s), up to {cfg.kiterunner_timeout}s — no output until it "
+                      "finishes; Ctrl-C to skip.")
+            routes, meta = run_kiterunner(live_urls, timeout=cfg.kiterunner_timeout)
             result.tool_runs.append(meta)
             _absorb(routes)
-            _log(cfg, f"[*] kiterunner: {meta.get('reason') or f'{len(routes)} route(s)'}")
+            _wl = f" [{meta['wordlist']}]" if meta.get("wordlist") else ""
+            _log(cfg, f"[*] kiterunner{_wl}: {meta.get('reason') or f'{len(routes)} route(s)'}")
 
         if cfg.run_arjun and (probe_urls or live_urls):
             hidden, meta = run_arjun(probe_urls or live_urls)

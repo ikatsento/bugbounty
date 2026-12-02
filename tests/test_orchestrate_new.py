@@ -82,6 +82,25 @@ def test_kiterunner_no_wordlist_skips(monkeypatch):
     assert routes == [] and "wordlist" in meta["reason"]
 
 
+def test_kiterunner_timeout_keeps_partial_routes(monkeypatch, tmp_path):
+    wl = tmp_path / "routes-small.kite"
+    wl.write_text("x")
+    monkeypatch.setattr(kiterunner, "find_tool", lambda n: "/bin/kr")
+    monkeypatch.setattr(kiterunner, "_find_wordlist", lambda: str(wl))
+
+    partial = json.dumps({"url": "https://x.com/api/early"}) + "\n"
+
+    def fake_run(cmd, capture_output, text, timeout):
+        # Simulate the cap firing mid-run with some output already emitted.
+        raise subprocess.TimeoutExpired(cmd, timeout, output=partial)
+    monkeypatch.setattr(kiterunner.subprocess, "run", fake_run)
+
+    routes, meta = kiterunner.run_kiterunner(["https://x.com"], timeout=5)
+    assert meta["ran"] and "timeout" in meta["reason"]
+    assert routes == ["https://x.com/api/early"]          # partial kept
+    assert meta["wordlist"] == "routes-small.kite"
+
+
 # ---- trufflehog -----------------------------------------------------------
 
 def test_trufflehog_verified_is_critical(monkeypatch):

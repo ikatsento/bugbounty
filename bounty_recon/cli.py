@@ -104,6 +104,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="brute-force hidden HTTP params, then test them (implies --crawl)")
     rg.add_argument("--kiterunner", action="store_true",
                     help="brute-force API routes (needs KITERUNNER_WORDLIST; implies --crawl)")
+    rg.add_argument("--kiterunner-timeout", type=int, default=300, metavar="SECS",
+                    help="per-run cap for kiterunner (default 300s). It prefers the "
+                         "fast routes-small.kite; point KITERUNNER_WORDLIST at "
+                         "routes-large.kite for an exhaustive (slow) sweep.")
     rg.add_argument("--trufflehog", action="store_true",
                     help="verified secret scanning of JS bundles (implies --crawl)")
     rg.add_argument("--burp", action="append", metavar="FILE",
@@ -268,6 +272,7 @@ def main(argv: list[str] | None = None) -> int:
         run_jsluice=args.jsluice or allmode,
         run_arjun=args.arjun or allmode,
         run_kiterunner=args.kiterunner or allmode,
+        kiterunner_timeout=args.kiterunner_timeout,
         run_trufflehog=args.trufflehog or allmode,
         import_files=(args.burp or []) + (args.urls or []),
         post_targets=post_targets,
