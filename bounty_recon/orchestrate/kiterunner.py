@@ -68,8 +68,9 @@ def run_kiterunner(live_urls: list[str], timeout: int = 900) -> tuple[list[str],
         tf.write("\n".join(targets))
         in_path = tf.name
 
-    flag = "-A" if wordlist.endswith(".kite") else "-w"
-    cmd = [binary, "scan", in_path, flag, wordlist, "-o", "json", "-x", "10", "-j", "100"]
+    # A .kite (kitebuilder) file loads with -w; a plain word list with -W.
+    flag = "-w" if wordlist.endswith(".kite") else "-W"
+    cmd = [binary, "scan", in_path, flag, wordlist, "-o", "json", "-x", "3", "-j", "10"]
     routes: set[str] = set()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
