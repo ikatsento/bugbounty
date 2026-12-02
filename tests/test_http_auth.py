@@ -58,27 +58,44 @@ def test_per_call_header_still_wins_with_auth(fake_client):
     assert fake_client.last_headers.get("Cookie") == "override=1"
 
 
-def test_no_store_cookie_jar_never_stores_set_cookie():
-    # The real false-positive: an authenticated response rotates the session via
-    # Set-Cookie; a normal jar stores it and auto-attaches it to a later no_auth
-    # probe. The no-store jar must drop it so later requests stay anonymous.
+def test_null_jar_prevents_set_cookie_leaking_to_next_request():
+    # The actual failing sequence, end-to-end through a real httpx client:
+    # response #1 sets a session cookie; without the null jar httpx would store
+    # it and auto-attach it to request #2. With the null jar, request #2 must
+    # carry NO Cookie header at all.
     import httpx
 
     if not H.HAS_HTTPX:
         import pytest
         pytest.skip("httpx not installed")
 
-    req = httpx.Request("GET", "https://x.com/api/memory")
-    resp = httpx.Response(
-        200, request=req,
-        headers=[("set-cookie",
-                  "__Secure-authjs.session-token=ROTATED; Path=/; Secure; HttpOnly")],
-    )
+    seen_cookie_headers = []
 
-    normal = httpx.Cookies()
-    normal.extract_cookies(resp)
-    assert "__Secure-authjs.session-token" in normal          # control: normal stores
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_cookie_headers.append(request.headers.get("cookie"))
+        return httpx.Response(
+            200,
+            headers=[("set-cookie",
+                      "__Secure-authjs.session-token=SECRET; Path=/; Secure; HttpOnly")],
+            text="ok",
+        )
 
-    jar = H._NoStoreCookies()
-    jar.extract_cookies(resp)
-    assert list(jar.keys()) == []                             # no-store drops it
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    H._install_null_jar(client)
+    client.get("https://x.com/api/thing")      # #1: server sets session cookie
+    client.get("https://x.com/api/other")      # #2: must NOT resend it
+    client.close()
+
+    assert seen_cookie_headers == [None, None]  # neither request carried a jar cookie
+
+
+def test_null_jar_is_installed_on_shared_client():
+    # The shared client must get the null jar (not a default CookieJar), so it
+    # never persists cookies between requests.
+    if not H.HAS_HTTPX:
+        import pytest
+        pytest.skip("httpx not installed")
+    H.close_client()
+    c = H._get_client()
+    assert isinstance(c.cookies.jar, H._NullJar)
+    H.close_client()

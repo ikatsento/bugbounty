@@ -71,23 +71,42 @@ _CLIENT = None
 _CLIENT_LOCK = threading.Lock()
 
 
-if HAS_HTTPX:
-    class _NoStoreCookies(httpx.Cookies):
-        """A cookie jar that never stores server Set-Cookie headers.
+import http.cookiejar as _cookiejar
 
-        The scanner controls authentication explicitly: the configured session
-        is attached as a ``Cookie`` header on each request (unless ``no_auth``).
-        If the shared client kept a normal jar, a ``Set-Cookie`` from an
-        authenticated response (NextAuth and friends rotate the session token on
-        every request) would be stored and then AUTO-ATTACHED to later requests —
-        including a ``no_auth`` probe — silently re-authenticating it and turning
-        a protected 401 into a 200. That is the false-positive we must not allow,
-        so storage is a no-op and every request carries only what we set.
-        """
-        def extract_cookies(self, response) -> None:  # noqa: D102
-            return None
-else:  # pragma: no cover
-    _NoStoreCookies = None
+
+class _NullJar(_cookiejar.CookieJar):
+    """A cookie jar that stores nothing and sends nothing.
+
+    The scanner controls authentication explicitly: the configured session is
+    attached as a ``Cookie`` header on each request (unless ``no_auth``). A
+    normal jar would store a ``Set-Cookie`` from an authenticated response
+    (NextAuth and friends rotate the session token on every request) and then
+    AUTO-ATTACH it to later requests — including a ``no_auth`` probe — silently
+    re-authenticating it and turning a protected 401 into a 200. That is the
+    false positive we must never emit.
+
+    We null the jar at the ``http.cookiejar`` layer (not via an ``httpx.Cookies``
+    subclass): ``httpx.Client(cookies=...)`` re-wraps whatever it is given in a
+    fresh ``httpx.Cookies``, discarding a subclass — but it still delegates
+    storage/sending to ``cookies.jar``, so replacing that jar sticks.
+    """
+
+    def extract_cookies(self, response, request) -> None:  # never store
+        return None
+
+    def set_cookie(self, cookie) -> None:                  # belt and braces
+        return None
+
+    def add_cookie_header(self, request) -> None:          # never send from jar
+        return None
+
+
+def _install_null_jar(client) -> None:
+    """Replace a client's cookie jar so it never persists cookies."""
+    try:
+        client.cookies.jar = _NullJar()
+    except Exception:  # pragma: no cover - defensive
+        pass
 
 
 def configure(threads=None, rate=None, retries=None, timeout=None,
@@ -126,12 +145,11 @@ def _get_client():
                 )
                 try:
                     _CLIENT = httpx.Client(http2=True, verify=True, limits=limits,
-                                           trust_env=False, headers=BROWSER_HEADERS,
-                                           cookies=_NoStoreCookies())
+                                           trust_env=False, headers=BROWSER_HEADERS)
                 except Exception:
                     _CLIENT = httpx.Client(http2=False, verify=True, limits=limits,
-                                           trust_env=False, headers=BROWSER_HEADERS,
-                                           cookies=_NoStoreCookies())
+                                           trust_env=False, headers=BROWSER_HEADERS)
+                _install_null_jar(_CLIENT)   # never persist Set-Cookie (see _NullJar)
     return _CLIENT
 
 
