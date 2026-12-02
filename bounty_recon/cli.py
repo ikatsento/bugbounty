@@ -128,6 +128,16 @@ def build_parser() -> argparse.ArgumentParser:
                     help="a SECOND identity's Cookie — enables two-session BOLA confirmation")
     ag.add_argument("--header-b", action="append", metavar="K:V",
                     help="a second identity's header (repeatable); use with the IDOR/BOLA test")
+    ag.add_argument("--login", action="store_true",
+                    help="open a real browser, let you log in by hand, then capture the "
+                         "session cookie automatically (needs Playwright). No password stored.")
+    ag.add_argument("--login-b", action="store_true",
+                    help="after --login, open a SECOND browser to capture a second "
+                         "identity's session for BOLA (goes to the --cookie-b slot)")
+    ag.add_argument("--login-url", metavar="URL",
+                    help="page to open for login (default: https://<target>/)")
+    ag.add_argument("--login-headless", action="store_true",
+                    help="run the login browser headless (only useful for a no-UI auto flow)")
 
     og = p.add_argument_group("output")
     og.add_argument("-o", "--out", metavar="PREFIX", help="write PREFIX.{md,json,sarif}")
@@ -174,6 +184,44 @@ def main(argv: list[str] | None = None) -> int:
 
     auth_a = _parse_headers(args.header, args.cookie)
     auth_b = _parse_headers(args.header_b, args.cookie_b)
+
+    # Interactive browser login: capture a live session cookie (and optionally a
+    # second identity) instead of pasting one by hand. Scope-filtered in login.py.
+    if args.login or args.login_b:
+        from bounty_recon.core.login import capture_session, cookies_to_header
+        start = args.login_url or f"https://{target}/"
+
+        def _capture(label):
+            ck = capture_session(start, sc.allows, headless=args.login_headless,
+                                 log=lambda m: print(m, file=sys.stderr), label=label)
+            if not ck:
+                print(f"[!] login ({label}) captured no in-scope cookies — did the "
+                      "login complete? Continuing unauthenticated.", file=sys.stderr)
+                return None
+            print(f"[i] captured {len(ck)} in-scope cookie(s) from login ({label}): "
+                  f"{', '.join(list(ck)[:6])}{' …' if len(ck) > 6 else ''}",
+                  file=sys.stderr)
+            return cookies_to_header(ck)
+
+        try:
+            if args.login:
+                hdr = _capture("A")
+                if hdr and "Cookie" not in auth_a:
+                    auth_a["Cookie"] = hdr
+                elif hdr:
+                    print("[i] --cookie already set; keeping it over the login cookie.",
+                          file=sys.stderr)
+            if args.login_b:
+                hdr_b = _capture("B")
+                if hdr_b and "Cookie" not in auth_b:
+                    auth_b["Cookie"] = hdr_b
+                elif hdr_b:
+                    print("[i] --cookie-b already set; keeping it over the login cookie.",
+                          file=sys.stderr)
+        except (RuntimeError, ValueError) as e:
+            print(f"error: --login: {e}", file=sys.stderr)
+            return 2
+
     configure_http(threads=args.threads, rate=args.rate,
                    auth_headers=auth_a, auth_headers_b=auth_b)
     if auth_a:
