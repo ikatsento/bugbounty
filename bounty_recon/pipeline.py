@@ -16,6 +16,7 @@ from bounty_recon.detect import (
     PASSIVE_DETECTORS,
 )
 from bounty_recon.detect import exposures as _exposures
+from bounty_recon.detect import sqli as _sqli
 from bounty_recon.orchestrate.nuclei import run_nuclei
 from bounty_recon.orchestrate.dalfox import run_dalfox
 from bounty_recon.orchestrate.sqlmap import run_sqlmap
@@ -32,6 +33,7 @@ from bounty_recon.recon import (
 from bounty_recon.recon.dns import check_dns_takeover
 from bounty_recon.recon.params import classify_url
 from bounty_recon.recon import jsintel
+from bounty_recon.recon import forms as _forms
 
 
 @dataclass
@@ -47,6 +49,8 @@ class ScanConfig:
     content: bool = False         # content discovery (ffuf / native brute)
     run_sqlmap: bool = False      # sqlmap over SQLi-class candidates
     import_files: list = field(default_factory=list)  # Burp XML / URL-list files
+    post_targets: list = field(default_factory=list)  # request dicts (POST/JSON body SQLi)
+    discover_forms: bool = True   # auto-find POST forms / JS posts for body-SQLi
     max_hosts: int = 25
     max_dalfox_urls: int = 150
     max_active_urls: int = 150
@@ -193,6 +197,23 @@ def run_scan(cfg: ScanConfig, sc: _scope.Scope) -> ScanResult:
                 _log(cfg, f"[*] JS intel: {len(ji_endpoints)} endpoint(s), "
                           f"{len(ji.get('buckets', []))} bucket ref(s)")
 
+        # 3e. Auto-discover POST request shapes (HTML forms + JS fetch/axios) so
+        #     body-SQLi testing needs no hand-captured request. Explicitly supplied
+        #     --request-file targets are kept and take precedence.
+        post_targets = list(cfg.post_targets or [])
+        if cfg.discover_forms and cfg.active and probe_urls:
+            try:
+                discovered = _forms.discover(probe_urls)
+            except Exception:
+                discovered = []
+            if discovered:
+                have = {(r.get("url"), r.get("body")) for r in post_targets}
+                for r in discovered:
+                    if (r.get("url"), r.get("body")) not in have:
+                        post_targets.append(r)
+                _log(cfg, f"[*] Discovered {len(discovered)} POST request shape(s) "
+                          f"(forms / JS); {len(post_targets)} total to body-test")
+
         # 4. Passive native detectors (header posture, CORS, secrets, exposures, ...).
         if cfg.run_detectors and probe_urls:
             _log(cfg, f"[*] Running passive detectors on {len(probe_urls)} URL(s)...")
@@ -265,6 +286,22 @@ def run_scan(cfg: ScanConfig, sc: _scope.Scope) -> ScanResult:
                         pass
             _log(cfg, f"    active: {len(result.findings) - before} finding(s)")
 
+        # 4c-iii. Active SQLi over supplied request bodies (login/JSON-API POSTs).
+        #         These reach the POST-body surface that URL crawling never sees.
+        if cfg.active and post_targets:
+            _log(cfg, f"[*] Active body-SQLi testing on {len(post_targets)} "
+                      f"request(s) (supplied + discovered)...")
+            before = len(result.findings)
+            for req in post_targets:
+                try:
+                    for f in _sqli.run(req, result):
+                        result.add(f)
+                except _scope.ScopeError:
+                    raise
+                except Exception:
+                    pass
+            _log(cfg, f"    body-SQLi: {len(result.findings) - before} finding(s)")
+
         # 5. Orchestrated tooling (nuclei).
         if cfg.run_nuclei and live_urls:
             _log(cfg, "[*] Running nuclei...")
@@ -297,6 +334,17 @@ def run_scan(cfg: ScanConfig, sc: _scope.Scope) -> ScanResult:
                     for f in findings:
                         result.add(f)
                 _log(cfg, f"    sqlmap: {len(result.findings) - before} finding(s)")
+            # sqlmap over POST/JSON request bodies (supplied + discovered) via --data.
+            if post_targets:
+                before = len(result.findings)
+                for req in post_targets[: cfg.max_sqlmap_urls]:
+                    findings, meta = run_sqlmap(req.get("url", ""),
+                                                data=req.get("body") or None)
+                    result.tool_runs.append(meta)
+                    for f in findings:
+                        result.add(f)
+                _log(cfg, f"    sqlmap (bodies): "
+                          f"{len(result.findings) - before} finding(s)")
     finally:
         close_client()
         _scope.set_active(None)
