@@ -37,6 +37,14 @@ KNOWN_TOOLS: dict[str, ToolSpec] = {
                      "go install github.com/ffuf/ffuf/v2@latest"),
     "gau": ToolSpec("gau", "URL harvesting",
                     "go install github.com/lc/gau/v2/cmd/gau@latest"),
+    "jsluice": ToolSpec("jsluice", "deep JS endpoint/secret mining",
+                        "go install github.com/BishopFox/jsluice/cmd/jsluice@latest"),
+    "arjun": ToolSpec("arjun", "hidden HTTP param discovery",
+                      "pipx install arjun"),
+    "kr": ToolSpec("kr", "API route brute-force (kiterunner)",
+                   "go install github.com/assetnote/kiterunner/cmd/kr@latest"),
+    "trufflehog": ToolSpec("trufflehog", "verified secret scanning",
+                           "brew install trufflehog"),
 }
 
 

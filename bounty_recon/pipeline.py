@@ -23,6 +23,10 @@ from bounty_recon.orchestrate.sqlmap import run_sqlmap
 from bounty_recon.orchestrate.ffuf import run_ffuf
 from bounty_recon.orchestrate.burp import import_urls
 from bounty_recon.orchestrate.urls import harvest_urls
+from bounty_recon.orchestrate.jsluice import run_jsluice
+from bounty_recon.orchestrate.arjun import run_arjun
+from bounty_recon.orchestrate.kiterunner import run_kiterunner
+from bounty_recon.orchestrate.trufflehog import run_trufflehog
 from bounty_recon.recon import (
     check_live,
     enum_subdomains,
@@ -48,6 +52,10 @@ class ScanConfig:
     run_cve: bool = False         # version-aware CVE fingerprinting
     content: bool = False         # content discovery (ffuf / native brute)
     run_sqlmap: bool = False      # sqlmap over SQLi-class candidates
+    run_jsluice: bool = False     # deep JS mining (endpoints + secrets)
+    run_arjun: bool = False       # hidden HTTP param discovery
+    run_kiterunner: bool = False  # API route brute-force
+    run_trufflehog: bool = False  # verified secret scanning of JS
     import_files: list = field(default_factory=list)  # Burp XML / URL-list files
     post_targets: list = field(default_factory=list)  # request dicts (POST/JSON body SQLi)
     discover_forms: bool = True   # auto-find POST forms / JS posts for body-SQLi
@@ -115,6 +123,7 @@ def run_scan(cfg: ScanConfig, sc: _scope.Scope) -> ScanResult:
 
         # 3b. URL harvest (gau + katana) -> param discovery -> surface map.
         param_urls: list[str] = []
+        js_files: list[str] = []
         if cfg.harvest_urls and live_urls:
             _log(cfg, "[*] Harvesting URLs (gau + katana)...")
             urls, umeta = harvest_urls(cfg.domain, live_urls)
@@ -172,6 +181,7 @@ def run_scan(cfg: ScanConfig, sc: _scope.Scope) -> ScanResult:
         if cfg.harvest_urls and live_urls:
             ji = jsintel.harvest(live_urls)
             ji_endpoints = ji.get("endpoints", [])
+            js_files = ji.get("js", [])
             if ji_endpoints:
                 result.endpoints = sorted(set(result.endpoints) | set(ji_endpoints))
                 probe_urls = list(dict.fromkeys(probe_urls + ji_endpoints))
@@ -196,6 +206,53 @@ def run_scan(cfg: ScanConfig, sc: _scope.Scope) -> ScanResult:
             if ji_endpoints or ji.get("buckets"):
                 _log(cfg, f"[*] JS intel: {len(ji_endpoints)} endpoint(s), "
                           f"{len(ji.get('buckets', []))} bucket ref(s)")
+
+        # 3f. External discovery orchestrators (jsluice / kiterunner / arjun /
+        #     trufflehog). Each skips cleanly if its binary (or wordlist) is
+        #     missing. Everything they find is absorbed into the probe/active/param
+        #     surface, so a discovered route or param is actually TESTED.
+        def _absorb(new_urls):
+            nonlocal probe_urls, param_urls
+            if not new_urls:
+                return
+            result.endpoints = sorted(set(result.endpoints) | set(new_urls))
+            probe_urls = list(dict.fromkeys(probe_urls + list(new_urls)))
+            newp = parameterized(list(new_urls))
+            if newp:
+                param_urls = list(dict.fromkeys(param_urls + newp))
+                result.parameters = param_urls
+            for u in new_urls:
+                for cls in classify_url(u):
+                    result.surface.setdefault(cls, [])
+                    if u not in result.surface[cls] and len(result.surface[cls]) < 25:
+                        result.surface[cls].append(u)
+
+        if cfg.run_jsluice and js_files:
+            eps, secrets, meta = run_jsluice(js_files)
+            result.tool_runs.append(meta)
+            _absorb(eps)
+            for f in secrets:
+                result.add(f)
+            _log(cfg, f"[*] jsluice: {meta.get('reason') or f'{len(eps)} endpoint(s), {len(secrets)} secret(s)'}")
+
+        if cfg.run_kiterunner and live_urls:
+            routes, meta = run_kiterunner(live_urls)
+            result.tool_runs.append(meta)
+            _absorb(routes)
+            _log(cfg, f"[*] kiterunner: {meta.get('reason') or f'{len(routes)} route(s)'}")
+
+        if cfg.run_arjun and (probe_urls or live_urls):
+            hidden, meta = run_arjun(probe_urls or live_urls)
+            result.tool_runs.append(meta)
+            _absorb(hidden)
+            _log(cfg, f"[*] arjun: {meta.get('reason') or f'{len(hidden)} hidden-param URL(s)'}")
+
+        if cfg.run_trufflehog and js_files:
+            secrets, meta = run_trufflehog(js_files)
+            result.tool_runs.append(meta)
+            for f in secrets:
+                result.add(f)
+            _log(cfg, f"[*] trufflehog: {meta.get('reason') or f'{len(secrets)} secret(s)'}")
 
         # 3e. Auto-discover POST request shapes (HTML forms + JS fetch/axios) so
         #     body-SQLi testing needs no hand-captured request. Explicitly supplied

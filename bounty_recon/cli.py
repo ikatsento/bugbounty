@@ -82,6 +82,18 @@ def build_parser() -> argparse.ArgumentParser:
                     help="content discovery — brute-force hidden paths/APIs (ffuf or native)")
     rg.add_argument("--sqlmap", action="store_true",
                     help="run sqlmap on SQLi-class candidate URLs (capped; intrusive)")
+    rg.add_argument("--deep", action="store_true",
+                    help="FULL VISION: everything --all does PLUS jsluice, arjun, "
+                         "kiterunner and trufflehog, feeding all discovered surface "
+                         "back into the detectors. The deepest, slowest mode.")
+    rg.add_argument("--jsluice", action="store_true",
+                    help="deep JS mining for endpoints + secrets (implies --crawl)")
+    rg.add_argument("--arjun", action="store_true",
+                    help="brute-force hidden HTTP params, then test them (implies --crawl)")
+    rg.add_argument("--kiterunner", action="store_true",
+                    help="brute-force API routes (needs KITERUNNER_WORDLIST; implies --crawl)")
+    rg.add_argument("--trufflehog", action="store_true",
+                    help="verified secret scanning of JS bundles (implies --crawl)")
     rg.add_argument("--burp", action="append", metavar="FILE",
                     help="import URLs from a Burp Suite 'Save items' XML export "
                          "(repeatable) — reaches AUTHENTICATED surface")
@@ -154,23 +166,30 @@ def main(argv: list[str] | None = None) -> int:
                   f"({sc.reason(host)}).", file=sys.stderr)
             return 2
         post_targets.append(req)
-    if post_targets and not (args.active or args.all):
+    if post_targets and not (args.active or args.all or args.deep):
         print("[i] --request-file supplied but not --active: body-SQLi payloads "
               "will NOT be sent. Add --active to test them.", file=sys.stderr)
 
-    # --all is the one-touch switch: full recon + every detector + nuclei + files.
-    out_prefix = args.out or (target if args.all else None)
+    # --deep = --all PLUS the external discovery orchestrators (full vision).
+    allmode = args.all or args.deep
+    # --all / --deep are the one-touch switches: recon + every detector + files.
+    out_prefix = args.out or (target if allmode else None)
 
     cfg = ScanConfig(
         domain=target,
         enum_subs=not args.no_subs,
-        run_nuclei=args.nuclei or args.all,
-        harvest_urls=args.crawl or args.dalfox or args.active or args.all,
-        run_dalfox=args.dalfox or args.all,
-        active=args.active or args.all,
-        run_cve=args.cve or args.all,
-        content=args.content or args.all,
-        run_sqlmap=args.sqlmap or args.all,
+        run_nuclei=args.nuclei or allmode,
+        harvest_urls=(args.crawl or args.dalfox or args.active or allmode
+                      or args.jsluice or args.arjun or args.kiterunner or args.trufflehog),
+        run_dalfox=args.dalfox or allmode,
+        active=args.active or allmode,
+        run_cve=args.cve or allmode,
+        content=args.content or allmode,
+        run_sqlmap=args.sqlmap or allmode,
+        run_jsluice=args.jsluice or allmode,
+        run_arjun=args.arjun or allmode,
+        run_kiterunner=args.kiterunner or allmode,
+        run_trufflehog=args.trufflehog or allmode,
         import_files=(args.burp or []) + (args.urls or []),
         post_targets=post_targets,
         max_hosts=args.max_hosts,
