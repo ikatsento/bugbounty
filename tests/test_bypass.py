@@ -63,19 +63,23 @@ def test_candidate_bypass_rejects_fp_shapes():
     assert b._candidate_bypass(200, b"<h1>Admin panel</h1>" + b"y" * 300, base) is True
 
 
-# ── v5.0: status-change bypass (the "403 → 302" signal) ─────────────────────
+# ── v5.0/v5.5: status-change bypass (403 → 405/5xx tell) ────────────────────
 def test_status_change_bypass_fires_only_on_denied_baseline():
-    # a blocked 403/401 that becomes 3xx/405/5xx = a different code path reached
-    assert b._status_change_bypass(403, 302) is True
-    assert b._status_change_bypass(403, 301) is True
+    # a blocked 403/401 that becomes 405/5xx = a different code path reached
     assert b._status_change_bypass(403, 405) is True
     assert b._status_change_bypass(403, 500) is True
-    assert b._status_change_bypass(401, 307) is True
+    assert b._status_change_bypass(401, 502) is True
+    # v5.5: 3xx redirects are NO LONGER a tell — a 401/403 whose %2f/path-norm
+    # variant redirects is benign edge normalisation (Cloudflare trailing slash),
+    # not a bypass. This removed a large false-positive cluster on CDN targets.
+    assert b._status_change_bypass(403, 302) is False
+    assert b._status_change_bypass(403, 301) is False
+    assert b._status_change_bypass(401, 307) is False
+    assert b._status_change_bypass(403, 308) is False
     # no change / not a tracked code / baseline not denied → not a signal
     assert b._status_change_bypass(403, 403) is False
     assert b._status_change_bypass(403, 404) is False   # 404 is not in the change set
-    assert b._status_change_bypass(200, 302) is False   # baseline must be 401/403
-    assert b._status_change_bypass(302, 200) is False
+    assert b._status_change_bypass(200, 500) is False   # baseline must be 401/403
 
 
 def test_v5_bypass_data_structures():

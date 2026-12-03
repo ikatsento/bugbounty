@@ -293,7 +293,7 @@ except ImportError:
     console = _C()
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.5.0"
+VERSION  = "5.5.1"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -2368,19 +2368,28 @@ FLUTTER_BUNDLES = ["main.dart.js", "flutter_bootstrap.js", "flutter.js",
                    "assets/AssetManifest.json", "assets/FontManifest.json",
                    "assets/NOTICES"]
 
+_VALID_HOST_RE = re.compile(r'^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?::\d+)?$')
+
 def extract_urls_from_js(text: str) -> tuple:
     """Return (api_hosts, paths) harvested from a JS/Dart bundle. Broader than
     extract_endpoints_from_js so it recovers the API surface of SPA/Flutter apps
-    where routes are client-side and invisible to an HTML crawler."""
+    where routes are client-side and invisible to an HTML crawler.
+
+    Hosts are validated (real FQDN with a TLD, not `localhost`, not a bare
+    letter) so regex misfires like `a` or dev refs like `localhost:3000` don't
+    leak into findings."""
     hosts, paths = set(), set()
     for m in ABS_URL_PATTERN.finditer(text):
         u = m.group(1)
         try:
-            netloc = urlparse("https://" + u.split("://", 1)[1]).netloc
-            if netloc:
-                hosts.add(netloc.lower())
+            netloc = urlparse("https://" + u.split("://", 1)[1]).netloc.lower()
         except Exception:
-            pass
+            continue
+        host_only = netloc.split(":")[0]
+        if host_only in ("localhost", "127.0.0.1", "0.0.0.0") or host_only.endswith(".local"):
+            continue
+        if _VALID_HOST_RE.match(netloc):
+            hosts.add(netloc)
     for m in ROOTED_PATH_PATTERN.finditer(text):
         p = m.group(1)
         if p.endswith((".js", ".css", ".png", ".svg", ".woff", ".woff2",
@@ -2390,30 +2399,62 @@ def extract_urls_from_js(text: str) -> tuple:
     return sorted(hosts), sorted(paths)
 
 def probe_spa_bundles(base_url: str) -> tuple:
-    """Detect a Flutter/SPA front end and return (stack, extra_js_urls). Probes
-    the well-known Flutter bundle paths that a plain <script src> crawl misses
-    (main.dart.js is loaded dynamically by flutter_bootstrap.js)."""
+    """Detect a Flutter/SPA front end and return (stack, extra_js_urls). Finds
+    main.dart.js wherever it actually lives: it honours <base href>, reads the
+    bundle references out of index.html and flutter_bootstrap.js (which loads
+    main.dart.js dynamically, often from a hashed/sub-path), and falls back to
+    probing the well-known root paths."""
     root = f"{urlparse(base_url).scheme}://{urlparse(base_url).netloc}"
     found, stack = [], None
     try:
         _, _, body = http_get(base_url, timeout=10)
         html = body.decode("utf-8", "replace")
-        if "flutter" in html.lower() or "main.dart.js" in html or "flutter_bootstrap" in html:
-            stack = "Flutter (web)"
     except Exception:
         html = ""
+    if "flutter" in html.lower() or "main.dart.js" in html or "flutter_bootstrap" in html:
+        stack = "Flutter (web)"
+
+    # Resolve against <base href> if present (Flutter apps served under a subpath).
+    base_href = base_url
+    m = re.search(r'<base\s+href=["\']([^"\']+)["\']', html, re.I)
+    if m:
+        base_href = urljoin(base_url, m.group(1))
+
+    candidates = set()
+    # 1) JS referenced directly in index.html (src= and bare string refs).
+    for rx in (r'src=["\']([^"\']+\.js(?:\?[^"\']*)?)["\']',
+               r'["\']([a-zA-Z0-9_./\-]*(?:main\.dart|flutter_bootstrap|flutter)\.js)["\']'):
+        for mm in re.finditer(rx, html):
+            candidates.add(urljoin(base_href, mm.group(1)))
+    # 2) Known Flutter files relative to base href AND site root.
     for name in FLUTTER_BUNDLES:
-        url = f"{root}/{name}"
+        candidates.add(urljoin(base_href, name))
+        candidates.add(f"{root}/{name}")
+    # 3) If flutter_bootstrap.js resolves, mine it for the real main.dart.js path.
+    for boot in [urljoin(base_href, "flutter_bootstrap.js"), f"{root}/flutter_bootstrap.js"]:
         try:
-            status, _, _ = http_get(url, timeout=8, method="GET")
-            if status == 200:
-                if stack is None:
-                    stack = "Flutter (web)"
-                if name.endswith(".js"):
-                    found.append(url)
+            st, _, bb = http_get(boot, timeout=8)
+            if st == 200:
+                stack = stack or "Flutter (web)"
+                for mm in re.finditer(r'["\']([a-zA-Z0-9_./\-]+\.js)["\']',
+                                      bb.decode("utf-8", "replace")):
+                    candidates.add(urljoin(boot, mm.group(1)))
+        except Exception:
+            pass
+
+    for url in list(candidates):
+        if not url.endswith(".js"):
+            continue
+        try:
+            status, hdrs, cbody = http_get(url, timeout=8, method="GET")
+            # Guard against SPA catch-all: a 200 that is really the HTML index.
+            ctype = (norm_headers(hdrs).get("content-type", "") or "").lower()
+            if status == 200 and "html" not in ctype and b"<!doctype html" not in cbody[:64].lower():
+                stack = stack or "Flutter (web)"
+                found.append(url)
         except Exception:
             continue
-    return stack, found
+    return stack, sorted(set(found))
 
 def extract_nextjs_routes_and_chunks(base_url: str, html_text: str) -> tuple:
     routes, chunks = set(), set()
@@ -3251,7 +3292,12 @@ def check_cve_fingerprints(base_url: str) -> list:
 NVD_API = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 # tech tokens we will NOT send to NVD (too generic → noise)
 _CVE_FEED_STOPWORDS = {"html", "http", "https", "json", "api", "web", "server",
-                       "javascript", "css", "cdn", "cache", "unknown", "static"}
+                       "javascript", "css", "cdn", "cache", "unknown", "static",
+                       # Generic CDN/WAF/edge and front-end framework names: these
+                       # keyword-match hundreds of unrelated NVD entries (the origin
+                       # app isn't the product), so they only generate noise.
+                       "cloudflare", "akamai", "fastly", "cloudfront", "varnish",
+                       "tailwind", "tailwindcss", "react", "vue", "nextjs", "webpack"}
 
 
 def _cvss_severity(metrics: dict) -> tuple:
@@ -3305,12 +3351,18 @@ def fetch_cves_for_tech(keyword: str, since_year: int = 2023, limit: int = 8) ->
     for year, score, cid, sev, desc in rows[:limit]:
         if sev in ("Info", "Low"):
             continue
-        out.append({"severity": sev, "category": "cve-feed",
-            "title": f"{cid} — possible match for detected tech '{kw}' (CVSS {score})",
+        # These are UNCONFIRMED keyword matches (no version check), so a real
+        # CVSS 9.8 for the product name does not mean the target is affected.
+        # Cap the finding at Medium to stop keyword leads dominating the report
+        # as fake Criticals; the true CVSS stays in the title/detail for triage.
+        capped = "Medium" if sev in ("Critical", "High") else sev
+        out.append({"severity": capped, "category": "cve-feed",
+            "title": f"{cid} — unconfirmed keyword lead for tech '{kw}' (NVD CVSS {score} {sev})",
             "url": f"https://nvd.nist.gov/vuln/detail/{cid}",
             "detail": f"NVD {year}: {desc[:240]}",
-            "evidence": f"Fetched live from NVD for keyword '{kw}'. LEAD ONLY — confirm the exact "
-                        "product+version is in use and the endpoint is actually vulnerable.",
+            "evidence": f"Fetched live from NVD for keyword '{kw}'. LEAD ONLY — unconfirmed "
+                        f"keyword match (capped to Medium). NVD rates it {sev} (CVSS {score}); "
+                        "confirm the exact product+version is in use before trusting that.",
             "command": f"nuclei -u <TARGET> -id {cid}   # or search nuclei-templates/ for {cid}",
             "remediation": f"Verify the running version; patch per the {cid} advisory."})
     return out
@@ -3459,7 +3511,13 @@ METHOD_BYPASS = ["POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "TRACE", "
 # Status codes that, when they REPLACE a 401/403 baseline, mean a different
 # (often less-protected) code path was reached: the classic "403 → 302" tell.
 # 200/201 get the stronger content-based check; these are the status-change set.
-BYPASS_STATUS_CHANGE = {200, 201, 204, 301, 302, 303, 307, 308, 405, 500, 501, 502}
+# Only genuine "tells" remain. 3xx redirects were removed: a 401/403 whose
+# path-normalised / %2f variant 3xx-redirects is almost always benign edge
+# normalisation (e.g. Cloudflare appending a trailing slash), not a bypass —
+# you never reach the content. It produced a storm of false positives against
+# CDN-fronted targets. 405 = route exists behind the ACL; 5xx = the payload
+# reached real server-side code. 2xx-with-content is handled as a STRONG hit.
+BYPASS_STATUS_CHANGE = {405, 500, 501, 502}
 
 
 def _status_change_bypass(base_status: int, variant_status: int) -> bool:
@@ -3624,8 +3682,9 @@ def detect_access_control_bypass(url: str) -> list:
                     "url": vu,
                     "detail": f"Baseline {url} = HTTP {base_status}; variant = HTTP {st} "
                               "(confirmed twice). A different code path was reached — the "
-                              "classic 403→3xx/405 tell. Follow the redirect / inspect the "
-                              "body in Burp to confirm real access. Needs manual proof.",
+                              "classic 403→405/5xx tell (route exists behind the ACL / payload "
+                              "hit server code). Inspect the body in Burp to confirm real "
+                              "access. Needs manual proof.",
                     "command": _hdr_curl(vu),
                     "command2": f'curl -sik "{vu}"   # inspect Location / body after the status flip',
                     "remediation": "Normalise the path BEFORE the ACL check; match edge and origin parsers."})
@@ -5664,11 +5723,20 @@ def main():
                 all_findings.append({"severity":sf["severity"],"category":"js-secrets","title":f"Secret in JS: {sf.get('type',sf.get('detail',''))}","url":sf["url"],"command":sf.get("command",""),"evidence":f"{sf.get('detail','')} | Sample: {sf.get('sample','')}","remediation":sf.get("remediation","")})
         if all_oauth: result.oauth_params = sorted(list(all_oauth))
         # Backend API hosts recovered from SPA bundles — prime testing targets.
+        # Drop the target's own apex, CDNs, analytics, and documentation/library
+        # reference hosts (react.dev, github.com, …) that are not the app backend.
+        _JS_HOST_DENY = (
+            "googleapis.com", "gstatic.com", "google.com", "google-analytics.com",
+            "googletagmanager.com", "sentry.io", "cloudflare.com", "cloudflareinsights.com",
+            "jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com", "fonts.googleapis.com",
+            "w3.org", "schema.org", "react.dev", "reactjs.org", "vuejs.org",
+            "github.com", "githubusercontent.com", "githubassets.com", "npmjs.com",
+            "mozilla.org", "example.com", "example.org", "jquery.com", "bootstrapcdn.com")
         ext_hosts = sorted(h for h in spa_hosts
-                           if domain not in h and not h.endswith((
-                               "googleapis.com", "gstatic.com", "google.com",
-                               "sentry.io", "cloudflare.com", "jsdelivr.net",
-                               "fonts.googleapis.com", "w3.org", "schema.org")))
+                           if domain not in h
+                           and h.split(":")[0] not in _JS_HOST_DENY
+                           and not any(h.split(":")[0] == d or h.split(":")[0].endswith("." + d)
+                                       for d in _JS_HOST_DENY))
         if ext_hosts:
             console.print(f"  Recovered {len(ext_hosts)} backend host(s) from JS bundles")
             all_findings.append({

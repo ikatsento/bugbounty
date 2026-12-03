@@ -25,6 +25,50 @@ def test_extract_urls_from_js_recovers_hosts_and_paths():
     assert "/app.js.map" not in paths
 
 
+def test_extract_urls_rejects_garbage_hosts():
+    # regex misfires ("a"), dev refs (localhost:3000) must not leak into findings
+    js = 'x="https://a/y"; d="http://localhost:3000/api"; ok="https://api.real.io/v1/me"'
+    hosts, _paths = b.extract_urls_from_js(js)
+    assert "api.real.io" in hosts
+    assert "a" not in hosts
+    assert not any("localhost" in h for h in hosts)
+
+
+def test_cve_feed_skips_generic_cdn_framework_keywords(monkeypatch):
+    # cloudflare / tailwind keyword-match hundreds of unrelated CVEs -> skipped
+    called = {"n": 0}
+    def fake(url, *a, **k):
+        called["n"] += 1
+        return (200, {}, b'{"vulnerabilities": []}')
+    monkeypatch.setattr(b, "http_get", fake)
+    assert b.fetch_cves_for_tech("cloudflare") == []
+    assert b.fetch_cves_for_tech("tailwind") == []
+    assert called["n"] == 0   # never even queried NVD
+
+
+def test_cve_feed_caps_keyword_lead_severity(monkeypatch):
+    # A real product keyword with a Critical CVE is reported, but capped to
+    # Medium because it is an unconfirmed keyword match (no version check).
+    payload = {
+        "vulnerabilities": [{
+            "cve": {
+                "id": "CVE-2099-0001",
+                "published": "2099-01-01T00:00:00",
+                "descriptions": [{"lang": "en", "value": "RCE in Acme CMS"}],
+                "metrics": {"cvssMetricV31": [{"cvssData": {"baseScore": 9.8,
+                            "baseSeverity": "CRITICAL"}}]},
+            }
+        }]
+    }
+    import json as _json
+    monkeypatch.setattr(b, "http_get",
+                        lambda url, *a, **k: (200, {}, _json.dumps(payload).encode()))
+    out = b.fetch_cves_for_tech("acmecms")
+    assert len(out) == 1
+    assert out[0]["severity"] == "Medium"        # capped
+    assert "9.8" in out[0]["title"] and "Critical" in out[0]["title"]  # true rating kept visible
+
+
 def test_probe_spa_bundles_detects_flutter(monkeypatch):
     def responder(url, *a, **k):
         if url.endswith(".js"):

@@ -1,5 +1,31 @@
 # Changelog
 
+## 5.5.1 — false-positive cleanup from a live run (2026)
+
+Fixes driven by a real `--full` run against a Cloudflare-fronted Flutter target:
+
+- **403→3xx "ACL bypass" false-positive storm removed.** A 401/403 whose
+  path-normalised / `%2f` variant *redirects* (301/302/303/307/308) is benign
+  edge normalisation (Cloudflare appending a trailing slash), not a bypass —
+  you never reach the content. Dropped all 3xx from the status-change tell;
+  only `405` (route exists behind the ACL) and `5xx` (payload hit server code)
+  remain, alongside the separate 2xx-with-distinct-content STRONG signal. This
+  alone removed ~12 bogus Medium findings in the sample run.
+- **CVE-feed keyword noise.** Generic CDN/WAF/front-end keywords
+  (`cloudflare`, `akamai`, `fastly`, `tailwind`, `react`, `vue`, `nextjs`, …)
+  are now skipped — they keyword-match hundreds of unrelated NVD entries. And
+  every CVE-feed lead is **capped at Medium** because it is an unconfirmed
+  keyword match (no version check); the true NVD rating stays in the title for
+  triage. No more "Critical 9.8" for a CSS framework.
+- **SPA/Flutter host harvesting tightened.** Recovered backend hosts are now
+  validated as real FQDNs, so regex misfires (`a`) and dev refs
+  (`localhost:3000`) are dropped; the denylist also filters documentation /
+  library hosts (`react.dev`, `github.com`, …) that are not the app backend.
+- **Flutter bundle discovery fixed ("harvesting 0 bundles").** `probe_spa_bundles`
+  now honours `<base href>`, reads bundle references out of `index.html` and
+  `flutter_bootstrap.js`, and guards against SPA catch-all 200s, so it locates
+  `main.dart.js` wherever it actually lives instead of only at the site root.
+
 ## 5.5.0 — depth: authenticated mode, confirmed races, SPA/Flutter surface (2026)
 
 Addressed the "needs deeper checks" gap: the tool mapped surface well but was
