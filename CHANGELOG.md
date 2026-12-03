@@ -1,5 +1,16 @@
 # Changelog
 
+## 5.7.2 — nuclei DAST fuzzing over the crawled surface (2026)
+
+The automated param-fuzzing layer the big frameworks (reconFTW/Osmedeus) run and
+we lacked. `run_nuclei_dast` + `--nuclei-dast` (on in `--full`/aggressive/redteam)
+pipes the crawled parameterised URLs into `nuclei -dast` (reflected XSS / SQLi /
+SSTI / LFI / redirect fuzzing templates); results are template-verified, tagged
+`DAST:`. Needs the `--crawl` surface to have produced param URLs.
+
+Tests unchanged (145) — subprocess-driven path covered by the existing nuclei
+plumbing; DAST is the same JSONL parse.
+
 ## 5.7.1 — injection-surface hygiene (2026)
 
 The v5.7.0 crawl worked (1 → 46 params tested) but started injecting into static

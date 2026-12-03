@@ -293,7 +293,7 @@ except ImportError:
     console = _C()
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.7.1"
+VERSION  = "5.7.2"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -3261,6 +3261,44 @@ def run_nuclei(target: str, out_dir: Path, include_cve: bool = True,
     except Exception as e:
         findings.append({"error":str(e)})
     return findings
+
+def run_nuclei_dast(param_urls: list, out_dir: Path) -> list:
+    """Run nuclei's DAST/fuzzing templates over the discovered parameterised URLs
+    — the automated param-fuzzing layer the big frameworks (reconFTW/Osmedeus) use
+    for reflected XSS / SQLi / SSTI / LFI / redirect in query params. nuclei does
+    its own verification, so these are template-confirmed, not raw heuristics."""
+    findings = []
+    np = subprocess.run(["which", "nuclei"], capture_output=True, text=True).stdout.strip()
+    if not np or not param_urls:
+        return findings
+    lst = out_dir / "dast_urls.txt"
+    lst.write_text("\n".join(param_urls[:300]), encoding="utf-8")
+    out_file = out_dir / "nuclei_dast.jsonl"
+    cmd = [np, "-list", str(lst), "-dast", "-jsonl", "-o", str(out_file), "-silent",
+           "-rl", str(int(HTTP_CFG["rate"]) or 50), "-c", str(HTTP_CFG["threads"])]
+    try:
+        subprocess.run(cmd, timeout=900, capture_output=True)
+        if out_file.exists():
+            for line in out_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    n = json.loads(line)
+                    findings.append({
+                        "severity": n.get("info", {}).get("severity", "info").capitalize(),
+                        "category": "nuclei",
+                        "title": "DAST: " + n.get("info", {}).get("name", "nuclei fuzzing finding"),
+                        "url": n.get("matched-at", ""),
+                        "detail": n.get("info", {}).get("description", ""),
+                        "command": f"nuclei -u \"{n.get('matched-at','')}\" -dast -id {n.get('template-id','')}",
+                        "remediation": n.get("info", {}).get("remediation", ""),
+                    })
+                except Exception:
+                    pass
+    except subprocess.TimeoutExpired:
+        findings.append({"error": "nuclei -dast timed out (900s) — narrow the URL list or lower -rl"})
+    except Exception as e:
+        findings.append({"error": str(e)})
+    return findings
+
 
 def parse_dalfox_output(text: str, min_confidence: float = 0.8) -> list:
     findings = []
@@ -6489,6 +6527,8 @@ def main():
                     help="Prove which payload encodings slip past the WAF (case/encode/unicode/parser/space) (--active)")
     ap.add_argument("--crawl",                action="store_true", dest="crawl",
                     help="Drive katana/gau/waybackurls/paramspider/arjun to build the attack surface (depth multiplier)")
+    ap.add_argument("--nuclei-dast",          action="store_true", dest="nuclei_dast",
+                    help="Run nuclei DAST/fuzzing templates over crawled parameterised URLs (needs --crawl surface)")
     ap.add_argument("--tls-downgrade",        action="store_true", dest="tls_downgrade",
                     help="Flag https endpoints that 3xx-redirect to cleartext http://")
     ap.add_argument("--content",              action="store_true",
@@ -6585,6 +6625,7 @@ def main():
         args.nextjs_bypass = args.nosqli_auth = args.mass_assign = args.oauth_test = args.aspnet = True
         args.waf_bypass = True
         args.crawl = True
+        args.nuclei_dast = True
         args.all_hosts = True
 
     # --full enables every module
@@ -6597,6 +6638,7 @@ def main():
         args.nextjs_bypass = args.nosqli_auth = args.mass_assign = args.oauth_test = args.aspnet = True
         args.waf_bypass = True
         args.crawl = True
+        args.nuclei_dast = True
         args.manual = args.tools = args.deep = args.cve_feed = args.content = True
 
     # --deep needs the discovery modules to have something to test
@@ -6727,11 +6769,11 @@ def main():
     # 3c. External crawl + parameter discovery (katana/gau/waybackurls/paramspider/arjun).
     # This is the depth multiplier: it builds the URL+param surface the injection
     # engine then attacks, instead of testing only the built-in crawler's handful.
-    crawl_urls = []
+    crawl_urls, crawl_params = [], []
     if getattr(args, "crawl", False) or getattr(args, "deep", False):
         console.print("\n[bold]3c. External Crawl + Param Discovery[/bold]" if HAS_RICH else "\n3c. External Crawl")
         rec = run_external_recon(domain, base_url, deep=getattr(args, "deep", False))
-        crawl_urls = rec["urls"]
+        crawl_urls, crawl_params = rec["urls"], rec["params"]
         console.print(f"  Crawled {len(crawl_urls)} in-scope URL(s), {len(rec['params'])} parameterised "
                       f"→ feeding the injection engine")
 
@@ -7178,6 +7220,14 @@ def main():
                                 update_templates=getattr(args, "update_templates", False)):
                 if "error" in n: all_passed.append(f"nuclei: {n['error']}")
                 else: all_findings.append(n)
+
+    # 22b. nuclei DAST / fuzzing over the crawled parameterised surface
+    if getattr(args, "nuclei_dast", False) and crawl_params:
+        console.print(f"\n[bold]22b. nuclei DAST Fuzzing[/bold] ({len(crawl_params)} param URL(s))"
+                      if HAS_RICH else f"\n22b. nuclei DAST ({len(crawl_params)} param URLs)")
+        for n in run_nuclei_dast(crawl_params, out_dir):
+            if "error" in n: all_passed.append(f"nuclei-dast: {n['error']}")
+            else: all_findings.append(n)
 
     # 23. CVE fingerprints
     if args.cve:
