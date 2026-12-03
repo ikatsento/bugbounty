@@ -1,5 +1,26 @@
 # Changelog
 
+## 5.4.0 — Burp Suite companion extension + dead-feature cleanup (2026)
+
+Added
+- **`burp/bounty_recon_burp.py`** — a single-file Jython extension that brings
+  the toolkit into Burp Suite across the three PortSwigger phases, with a
+  working lightweight analogue for each capability and a loadout guide
+  (`burp/README.md`) mapping every one to its official BApp:
+  - *Recon & Mapping:* Logger++-lite traffic table, Param-Miner-lite param/header
+    harvesting, JSON-beautifier message tab, Retire.js-lite vulnerable-JS check.
+  - *Testing:* Autorize-lite access-control/IDOR replay, CSRF-token passive
+    check, ActiveScan++-lite insertion-point checks (SSTI / reflection anomaly).
+  - *Exploitation & Validation:* Collaborator-Everywhere-lite OOB injection +
+    polling, Turbo-Intruder-lite concurrent/race sender.
+
+Removed
+- **`--playwright`** — the flag, its unused `playwright` import, and the README
+  install hint were dead weight: no code ever read `args.playwright` and no
+  headless crawl was ever performed, so the option silently did nothing. Removed
+  to stop advertising a feature that was not working. (The manual "crawl with a
+  headless browser" step in `Checklist/` remains as guidance.)
+
 ## 5.3.0 — deep coverage: every subdomain, every folder, exposed creds (2026)
 
 Addressed the core complaint that the scanner wasn't checking the whole site

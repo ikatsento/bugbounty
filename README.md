@@ -25,7 +25,6 @@
 ```bash
 # Install
 pip install -r requirements.txt
-# (optional) browser crawl:  playwright install chromium
 
 # Read-only recon (safe default)
 python3 bounty_recon.py -t target.com --profile passive --out-dir ./reports
@@ -125,9 +124,33 @@ bugbounty/
 │   ├── 2026_methodology.md  modern_surface.md
 ├── exploit_chains/
 │   ├── xss_to_ato.md  ssrf_to_rce.md
-└── report_templates/
-    └── report.md
+├── report_templates/
+│   └── report.md
+└── burp/                    ← Burp Suite companion extension (Jython)
+    ├── bounty_recon_burp.py ← recon / testing / exploitation tabs
+    └── README.md            ← install + per-phase BApp loadout
 ```
+
+---
+
+## Burp Suite companion extension
+
+`burp/bounty_recon_burp.py` is a single-file **Jython** extension that brings
+this workflow into Burp, split into the three PortSwigger phases:
+
+- **Recon & Mapping** — Logger++-lite traffic table, Param-Miner-lite param/header
+  harvesting, a JSON-beautifier message tab, and a Retire.js-lite vulnerable-JS
+  passive check.
+- **Testing** — Autorize-lite access-control/IDOR replay, a CSRF-token passive
+  check, and ActiveScan++-lite insertion-point checks (SSTI / reflection
+  anomaly).
+- **Exploitation & Validation** — Collaborator-Everywhere-lite OOB injection with
+  interaction polling, and a Turbo-Intruder-lite concurrent/race sender.
+
+Each feature is a lightweight analogue that loads with zero build (no Gradle,
+no `.jar`); [`burp/README.md`](burp/README.md) maps every one to the official
+BApp to install alongside it for depth. **Authorized targets only** — the
+active toggles send real traffic.
 
 ---
 
