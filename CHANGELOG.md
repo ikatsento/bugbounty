@@ -1,5 +1,22 @@
 # Changelog
 
+## 5.5.2 — method-tampering false-positive fix (2026)
+
+A second live run surfaced a new storm from the same heuristic family: **40×
+"ACL bypass via method tampering (TRACE: 403→405)"**. These are false positives
+— Cloudflare (and most servers) answer `405 Method Not Allowed` to `TRACE` on
+*every* path as a global policy, so "GET 403 → TRACE 405" is not a per-path
+bypass.
+
+Fixed
+- **Control-path baseline for method tampering.** A verb's status change now
+  counts only when the verb responds **differently on a non-restricted control
+  path** than it does on the 403 path. A blanket `TRACE→405` (same status
+  everywhere) is recognised as global method policy and dropped; a verb that is
+  `405` on the restricted path but `404`/`200` on the control path (reached
+  different logic on *this* path) is still reported. Removed all 40 bogus
+  findings in the sample run while keeping genuine method bypasses.
+
 ## 5.5.1 — false-positive cleanup from a live run (2026)
 
 Fixes driven by a real `--full` run against a Cloudflare-fronted Flutter target:

@@ -367,3 +367,33 @@ def test_discover_content_all_404_yields_nothing(monkeypatch):
     monkeypatch.setattr(b, "http_get", responder)
     res = b.discover_content("https://t")
     assert res["hits"] == [] and res["findings"] == []
+
+
+# ── v5.5.1: method-tampering control baseline (TRACE→405 FP suppression) ─────
+def test_method_tampering_global_405_is_not_a_bypass(monkeypatch):
+    # Server returns 405 for TRACE on EVERY path (global policy). A 403 path
+    # whose TRACE is 405 must NOT be reported — it is not a per-path bypass.
+    def responder(url, headers=None, follow=True, timeout=None, method="GET", body=None):
+        if method == "TRACE":
+            return 405, {}, b"method not allowed"      # global, path-independent
+        if url == "https://t.example/":
+            return 200, {}, b"home page " * 50          # control path is reachable
+        return 403, {}, b"forbidden"                    # restricted path + variants
+    monkeypatch.setattr(b, "http_get", responder)
+    out = b.detect_access_control_bypass("https://t.example/secret")
+    assert not any("method tampering" in f["title"].lower() for f in out)
+
+
+def test_method_tampering_path_specific_405_is_flagged(monkeypatch):
+    # PUT is 405 on the restricted path but 404 on the control path → the verb
+    # reached different logic *on this path*, which is a real signal.
+    def responder(url, headers=None, follow=True, timeout=None, method="GET", body=None):
+        if url == "https://t.example/":
+            return (404, {}, b"nf") if method == "PUT" else (200, {}, b"home " * 50)
+        if method == "PUT":
+            return 405, {}, b"method not allowed"
+        return 403, {}, b"forbidden"
+    monkeypatch.setattr(b, "http_get", responder)
+    out = b.detect_access_control_bypass("https://t.example/secret")
+    assert any("method tampering" in f["title"].lower() and "PUT" in f["title"]
+               for f in out)

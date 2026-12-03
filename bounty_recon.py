@@ -293,7 +293,7 @@ except ImportError:
     console = _C()
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.5.1"
+VERSION  = "5.5.2"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -3596,9 +3596,12 @@ def detect_access_control_bypass(url: str) -> list:
 
       • STRONG  — a variant returns 200/201 with distinct, non-error content
                   (High: reportable access to protected content).
-      • CHANGE  — a 403/401 that becomes 302/301/307/405/500/… (Medium: the
-                  "403→302" tell that a different, often less-protected, code
-                  path was reached — needs a manual Burp follow-up to prove).
+      • CHANGE  — a 403/401 that becomes 405/5xx (Medium: the "route exists
+                  behind the ACL / payload hit server code" tell). For method
+                  tampering this fires only when the verb behaves differently
+                  from how it responds on a non-restricted control path, so a
+                  server's blanket TRACE→405 policy is not misreported. 3xx
+                  redirects are NOT a tell (benign edge path-normalisation).
 
     Emits copy-paste curl + ffuf one-liners for each candidate.
     """
@@ -3652,6 +3655,23 @@ def detect_access_control_bypass(url: str) -> list:
         if not _status_change_bypass(base_status, v2s):
             return (False, 0)                         # not reproducible
         return (True, v2s)
+
+    # Control baseline for method tampering: how does each verb behave on a
+    # NON-restricted path? Many servers/CDNs answer 405 to TRACE/CONNECT/etc on
+    # EVERY path (global method policy). If the restricted path returns the same
+    # status the verb returns on the control path, it is not a per-path ACL
+    # bypass — it is the server's blanket method handling. This removes the
+    # 403→405 (TRACE) false-positive storm on CDN-fronted targets.
+    _control_url = origin + "/"
+    _method_control = {}
+    def _method_global_status(method):
+        if method not in _method_control:
+            try:
+                st, _, _ = http_get(_control_url, method=method, follow=False)
+            except Exception:
+                st = None
+            _method_control[method] = st
+        return _method_control[method]
 
     strong_hit = False       # cap: one strong finding per URL keeps the report clean
     change_hit = False
@@ -3735,14 +3755,19 @@ def detect_access_control_bypass(url: str) -> list:
                 continue
         if not change_hit:
             ok, st = _confirmed_change(url, method=m)
+            # Skip if the verb returns this same status on a non-restricted path
+            # (global method policy, e.g. TRACE→405 everywhere) — not a bypass.
+            if ok and st == _method_global_status(m):
+                ok = False
             if ok:
                 change_hit = True
                 findings.append({"severity": "Medium", "category": "access-bypass",
                     "title": f"Possible ACL bypass via method tampering ({m}: {base_status}→{st})",
                     "url": url,
-                    "detail": f"GET = HTTP {base_status}; {m} = HTTP {st} (confirmed twice). "
-                              f"A 405 means the route exists behind the ACL but rejects {m}; "
-                              "a 3xx/5xx means the verb reached different logic. Needs manual proof.",
+                    "detail": f"GET = HTTP {base_status}; {m} = HTTP {st} (confirmed twice, and "
+                              f"{m} does NOT return {st} on a non-restricted control path). The "
+                              f"verb reached different logic on this path specifically. Needs "
+                              "manual proof.",
                     "command": _hdr_curl(url, method=m),
                     "remediation": "Apply the authorization check to ALL methods, not just GET; deny unknown verbs."})
         if strong_hit and change_hit:
