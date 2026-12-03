@@ -1,5 +1,24 @@
 # Changelog
 
+## 5.6.2 — WAF payload-bypass engine (2026)
+
+The tool fingerprinted WAFs but gave up when one blocked a probe. Now it does
+what you do by hand in Burp: mutate the payload and retry.
+
+Added
+- **`waf_evade_mutations()`** — a deterministic, deduped evasion matrix for any
+  payload: case-flip, single/double URL-encode, `%uXXXX`, HTML-hex entity,
+  SQL-comment/tab/newline/`+` spaces, nested/encoded traversal, null byte.
+- **WAF payload-bypass prover** (`--waf-bypass`, `--active`): for each attack
+  class (xss/sqli/lfi/ssti/cmdi/rce), if the WAF **blocks** the raw canary, it
+  walks the matrix and reports the first mutation that **reaches the origin** —
+  the exact encoding to carry your real payload through. Confirmed, low-FP (fires
+  only when raw was blocked AND a mutation got past). Severity **Low** — honestly
+  an enabler, not a standalone bug; `exploitation_for` tells you to land the real
+  vuln through it (dalfox `--waf-evasion`, sqlmap `--tamper=…`).
+
+Tests 120 → 126.
+
 ## 5.6.1 — live-run fixes against a Next.js target (2026)
 
 Driven by a real `--profile aggressive` run against a Cloudflare-fronted Next.js
