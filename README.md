@@ -128,7 +128,8 @@ bugbounty/
 │   └── report.md
 └── burp/                    ← Burp Suite companion extension (Jython)
     ├── bounty_recon_burp.py ← recon / testing / exploitation tabs
-    └── README.md            ← install + per-phase BApp loadout
+    ├── README.md            ← install + per-phase BApp loadout
+    └── WRITEUPS.md          ← per-finding confirm / report / fix writeups
 ```
 
 ---
@@ -145,12 +146,16 @@ this workflow into Burp, split into the three PortSwigger phases:
   check, and ActiveScan++-lite insertion-point checks (SSTI / reflection
   anomaly).
 - **Exploitation & Validation** — Collaborator-Everywhere-lite OOB injection with
-  interaction polling, and a Turbo-Intruder-lite concurrent/race sender.
+  interaction polling, a Turbo-Intruder-lite concurrent/race sender, and a
+  **Follow 302→200 & reveal exposed** action that walks the redirect chain and
+  flags exposed keys/JWTs/dir-listings/stack-traces.
 
-Each feature is a lightweight analogue that loads with zero build (no Gradle,
-no `.jar`); [`burp/README.md`](burp/README.md) maps every one to the official
-BApp to install alongside it for depth. **Authorized targets only** — the
-active toggles send real traffic.
+Every finding embeds a copy-paste `curl -i` reproduce block (so you see the
+302/200) plus a background + remediation writeup — see
+[`burp/WRITEUPS.md`](burp/WRITEUPS.md). Each feature is a lightweight analogue
+that loads with zero build (no Gradle, no `.jar`); [`burp/README.md`](burp/README.md)
+maps every one to the official BApp to install alongside it for depth.
+**Authorized targets only** — the active toggles send real traffic.
 
 ---
 

@@ -34,6 +34,7 @@ from javax.swing import (JPanel, JTabbedPane, JScrollPane, JTable, JTextField,
                          BoxLayout, JMenuItem, SwingUtilities, BorderFactory)
 from javax.swing.table import AbstractTableModel
 from java.awt import BorderLayout, FlowLayout, Dimension
+from java.net import URL
 from java.util import ArrayList
 from java.lang import Runnable, Thread as JThread
 from threading import Thread, Lock
@@ -68,6 +69,103 @@ JS_LIB_SIGNATURES = [
     (re.compile(r"moment(?:\.min)?\.js.*?(\d+\.\d+\.\d+)", re.I),
      "Moment.js", (2, 29, 1), "Moment.js < 2.29.2 path-traversal (CVE-2022-24785); library is deprecated."),
 ]
+
+# Compact secret/exposure signatures used by "Follow 302->200 & reveal exposed"
+# to show WHAT a redirect was hiding once you reach the final 200 body.
+SECRET_PATTERNS = [
+    ("AWS access key",   re.compile(r"AKIA[0-9A-Z]{16}")),
+    ("Google API key",   re.compile(r"AIza[0-9A-Za-z_\-]{35}")),
+    ("Slack token",      re.compile(r"xox[baprs]-[0-9A-Za-z\-]{10,}")),
+    ("JWT",              re.compile(r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}")),
+    ("Private key",      re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----")),
+    ("Bearer token",     re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{20,}")),
+    ("Password in body", re.compile(r"(?i)[\"']?password[\"']?\s*[:=]\s*[\"'][^\"']{3,}[\"']")),
+    ("Stripe live key",  re.compile(r"sk_live_[0-9A-Za-z]{20,}")),
+    ("Firebase URL",     re.compile(r"[a-z0-9.\-]+\.firebaseio\.com")),
+    ("Directory listing", re.compile(r"<title>Index of /|<h1>Index of /")),
+    ("Stack trace",      re.compile(r"(?i)(traceback \(most recent call last\)|java\.lang\.[A-Za-z.]+Exception|at [\w.$]+\([\w.]+\.java:\d+\))")),
+]
+
+# Per-finding writeups: key -> (background, remediation). Attached to every Burp
+# Issue (Advisory tab) so each finding carries the "why it matters / how to
+# confirm / how to fix" detail instead of a bare one-liner.
+WRITEUPS = {
+    "idor": (
+        "Broken access control / IDOR. The same request, replayed with a "
+        "lower-privilege (or different user's) session, returned the same "
+        "resource. That means authorization is enforced by the UI or by "
+        "obscurity, not by the server. Confirm by checking the low-priv "
+        "response actually contains the privileged object (not an error "
+        "page), then demonstrate reading or modifying another user's data.",
+        "Enforce an object-level authorization check on the server for every "
+        "request: verify the authenticated principal owns, or has a role that "
+        "permits, the referenced object before returning or mutating it. Do "
+        "not rely on unguessable IDs."),
+    "csrf": (
+        "Cross-Site Request Forgery. A cookie-authenticated state-changing "
+        "request carries no anti-CSRF token, so a third-party page can forge "
+        "it in the victim's browser. Confirm by building an auto-submitting "
+        "cross-site HTML form (or fetch with credentials) and showing the "
+        "state change succeeds without the token.",
+        "Require a per-session, per-request anti-CSRF token on all "
+        "state-changing endpoints, and/or set the session cookie "
+        "SameSite=Lax or Strict. Reject requests whose Origin/Referer is "
+        "not the application's own."),
+    "retirejs": (
+        "Outdated client-side JavaScript library with known CVEs. Old "
+        "jQuery/Angular/Lodash/etc. ship exploitable XSS or prototype-"
+        "pollution bugs. Confirm the version is actually reachable and that "
+        "a documented sink (e.g. jQuery.html()) is used with attacker input.",
+        "Upgrade the library to a patched release, remove it if unused, and "
+        "add dependency scanning (Retire.js / npm audit) to CI so stale "
+        "versions are caught before release."),
+    "ssti": (
+        "Server-Side Template Injection. A template engine evaluated an "
+        "arithmetic payload (733*777 -> 569541), proving attacker input is "
+        "parsed as a template. Depending on the engine this escalates to "
+        "file read, SSRF, or RCE. Confirm the engine with engine-specific "
+        "probes before attempting escalation.",
+        "Never pass user input into the template source. Use a logic-less / "
+        "sandboxed template API and pass user data only as bound variables, "
+        "never concatenated into the template string."),
+    "reflection": (
+        "Reflected metacharacter anomaly. Backslash/quote/angle-bracket "
+        "characters came back unencoded, which is the precondition for "
+        "injection (XSS, SQLi, template, header). This is a lead, not a "
+        "confirmed bug: follow it with a context-appropriate payload and "
+        "prove execution or data access.",
+        "Context-aware output encoding at every sink, parameterized queries "
+        "for data access, and a strict Content-Security-Policy as "
+        "defense-in-depth."),
+    "oob": (
+        "Out-of-band interaction confirmed. The target made a DNS/HTTP "
+        "request to the Collaborator payload injected into a header or "
+        "parameter, proving blind SSRF / XXE / server-side request behaviour. "
+        "This is a strong, server-verified signal; capture the interaction "
+        "and the injected request as evidence.",
+        "Do not let user-controlled values drive server-side requests or XML "
+        "entity resolution. Allow-list outbound destinations, disable "
+        "external DTD/entity processing, and ignore request headers like "
+        "X-Forwarded-* for routing."),
+    "race": (
+        "Race condition. Firing many identical requests concurrently "
+        "produced inconsistent responses (differing status or length), which "
+        "indicates a check-then-act window with no locking. Typical impact: "
+        "double-spend, coupon/limit bypass, duplicate resource creation. "
+        "Confirm the business effect (e.g. balance applied twice).",
+        "Serialize the critical section with a database transaction plus a "
+        "unique constraint or row-level lock, or an idempotency key, so "
+        "concurrent requests cannot both pass the pre-condition."),
+    "exposure": (
+        "Sensitive data exposed after following a redirect. The endpoint "
+        "returned a 3xx that a browser/user would follow, and the final 200 "
+        "body contains secrets, a directory listing, or an error/stack "
+        "trace. A redirect is not an access-control boundary: the protected "
+        "content was still served.",
+        "Return 401/403 (not a redirect) for unauthorized access and do not "
+        "emit the protected body alongside a redirect. Remove secrets, "
+        "directory indexing, and verbose errors from responses."),
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -490,9 +588,11 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IProxyListener,
                                "Confirm the low-priv response contains the "
                                "privileged data." % (low_status, low_len,
                                                      orig_status, orig_len)),
-                              "High", "Tentative")
+                              "High", "Tentative", wkey="idor")
 
     def _authz_verdict(self, os_, ol, ls, ll):
+        if ls in (301, 302, 303, 307, 308):
+            return "ENFORCED (redirect)"
         if ls in (401, 403):
             return "ENFORCED"
         if ls == os_ and os_ == 200:
@@ -540,7 +640,7 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IProxyListener,
              "token (checked for: %s). If the session cookie is not SameSite and "
              "the endpoint changes state, it may be CSRF-able. Confirm with a "
              "cross-site form PoC." % (method, ", ".join(CSRF_TOKEN_HINTS))),
-            "Medium", "Tentative")]
+            "Medium", "Tentative", wkey="csrf")]
 
     def _check_js_libs(self, brr):
         resp = brr.getResponse()
@@ -561,7 +661,7 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IProxyListener,
                     % (lib, m.group(1)),
                     "%s version %s detected. %s Upgrade to the latest release."
                     % (lib, m.group(1), note),
-                    "Low", "Tentative"))
+                    "Low", "Tentative", wkey="retirejs"))
         return issues or None
 
     def _parse_ver(self, s):
@@ -618,7 +718,8 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IProxyListener,
         if detector and detector(body):
             return self._make_issue(
                 rr, "%s (ActiveScan++-lite)" % name, note, severity, "Firm",
-                insertionPoint)
+                insertionPoint,
+                wkey=("ssti" if name == "SSTI" else "reflection"))
         return None
 
     # IScannerCheck de-dup: one issue per (url, name)
@@ -700,7 +801,75 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IProxyListener,
             item = JMenuItem("Send N concurrent (race) [Bounty Recon]",
                              actionPerformed=lambda e: self._turbo_send(msgs[0]))
             menu.add(item)
+            reveal = JMenuItem(
+                "Follow 302->200 & reveal exposed [Bounty Recon]",
+                actionPerformed=lambda e: Thread(
+                    target=self._follow_and_reveal, args=(msgs[0],)).start())
+            menu.add(reveal)
         return menu
+
+    def _follow_and_reveal(self, messageInfo):
+        """Follow the redirect chain (up to 6 hops) and report every hop's
+        status, then scan each body for exposed secrets/listings/traces so you
+        SEE what the 302 was gating."""
+        cur_service = messageInfo.getHttpService()
+        cur_req = messageInfo.getRequest()
+        chain, exposed, last_rr = [], [], None
+        for _hop in range(6):
+            try:
+                rr = self._callbacks.makeHttpRequest(cur_service, cur_req)
+            except Exception as e:
+                self._log("reveal request error: %s" % e)
+                break
+            last_rr = rr
+            resp = rr.getResponse()
+            if resp is None:
+                break
+            a = self._helpers.analyzeResponse(resp)
+            status = a.getStatusCode()
+            url = self._helpers.analyzeRequest(rr).getUrl()
+            chain.append("%s %s" % (status, url.getPath() or "/"))
+            body = resp[a.getBodyOffset():].tostring()
+            for label, rx in SECRET_PATTERNS:
+                if rx.search(body) and label not in exposed:
+                    exposed.append(label)
+            if status in (301, 302, 303, 307, 308):
+                loc = None
+                for h in list(a.getHeaders()):
+                    if h.lower().startswith("location:"):
+                        loc = h.split(":", 1)[1].strip()
+                        break
+                if not loc:
+                    break
+                try:
+                    nxt = URL(url, loc) if not loc.lower().startswith("http") \
+                        else URL(loc)
+                    https = (nxt.getProtocol() == "https")
+                    port = nxt.getPort()
+                    if port == -1:
+                        port = 443 if https else 80
+                    cur_service = self._helpers.buildHttpService(
+                        nxt.getHost(), port, https)
+                    cur_req = self._helpers.buildHttpRequest(nxt)
+                except Exception as e:
+                    self._log("reveal redirect-build error: %s" % e)
+                    break
+            else:
+                break
+        chain_str = " -> ".join(chain) if chain else "(no response)"
+        exp_str = ", ".join(exposed) if exposed else "none"
+        self._exploit_model.add_row(
+            ["Redirect reveal", chain_str, "exposed: %s" % exp_str,
+             "%d hop(s)" % len(chain)])
+        self._log("Redirect chain: %s | exposed: %s" % (chain_str, exp_str))
+        if exposed and last_rr is not None:
+            self._raise_issue(
+                last_rr,
+                "Sensitive data exposed after following redirect (302->200)",
+                ("Following the redirect chain [%s] reached a response that "
+                 "exposes: <b>%s</b>. The redirect did not actually gate the "
+                 "content." % (chain_str, exp_str)),
+                "High", "Firm", wkey="exposure")
 
     def _turbo_send(self, messageInfo):
         try:
@@ -755,17 +924,52 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IProxyListener,
     #  Issue helpers
     # ===================================================================== #
     def _make_issue(self, brr, name, detail, severity, confidence,
-                    insertionPoint=None):
+                    insertionPoint=None, wkey=None):
         url = self._helpers.analyzeRequest(brr).getUrl()
-        return _Issue(url, [brr], name, detail, severity, confidence,
-                      self._callbacks)
+        bg, rem = WRITEUPS.get(
+            wkey,
+            ("Reported by the Bounty Recon companion extension (lightweight "
+             "check — always manually confirm).", None))
+        repro = self._curl_for(brr)
+        full_detail = ("%s<br><br><b>Reproduce (shows the 302/200):</b>"
+                       "<pre>%s</pre>"
+                       "<i>Add <code>-L</code> to curl to follow the redirect "
+                       "chain to the final 200.</i>"
+                       % (detail, self._html_escape(repro)))
+        return _Issue(url, [brr], name, full_detail, severity, confidence,
+                      self._callbacks, bg, rem)
 
-    def _raise_issue(self, brr, name, detail, severity, confidence):
+    def _raise_issue(self, brr, name, detail, severity, confidence, wkey=None):
         try:
             self._callbacks.addScanIssue(
-                self._make_issue(brr, name, detail, severity, confidence))
+                self._make_issue(brr, name, detail, severity, confidence,
+                                 wkey=wkey))
         except Exception as e:
             self._log("addScanIssue error: %s" % e)
+
+    def _html_escape(self, s):
+        return (s.replace("&", "&amp;").replace("<", "&lt;")
+                 .replace(">", "&gt;"))
+
+    def _curl_for(self, brr):
+        """Build a copy-paste curl that reproduces this exact request.
+        -i prints the status line + headers so you SEE the 302/200."""
+        info = self._helpers.analyzeRequest(brr)
+        method = info.getMethod()
+        url = info.getUrl().toString()
+        req = brr.getRequest()
+        body = req[info.getBodyOffset():].tostring()
+        parts = ["curl -sSk -i -X %s '%s'" % (method, url)]
+        for h in list(info.getHeaders())[1:]:
+            if ":" not in h:
+                continue
+            hname = h.split(":", 1)[0].strip().lower()
+            if hname in ("content-length", "host"):
+                continue  # curl sets these itself
+            parts.append("-H '%s'" % h.replace("'", "'\\''"))
+        if body:
+            parts.append("--data-raw '%s'" % body.replace("'", "'\\''"))
+        return " \\\n  ".join(parts)
 
     def _log(self, msg):
         try:
@@ -778,7 +982,8 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IProxyListener,
 #  IScanIssue implementation
 # --------------------------------------------------------------------------- #
 class _Issue(IScanIssue):
-    def __init__(self, url, http_msgs, name, detail, severity, confidence, cb):
+    def __init__(self, url, http_msgs, name, detail, severity, confidence, cb,
+                 background=None, remediation=None):
         self._url = url
         self._msgs = http_msgs
         self._name = name
@@ -786,6 +991,8 @@ class _Issue(IScanIssue):
         self._severity = severity
         self._confidence = confidence
         self._cb = cb
+        self._background = background
+        self._remediation = remediation
 
     def getUrl(self):
         return self._url
@@ -803,11 +1010,10 @@ class _Issue(IScanIssue):
         return self._confidence
 
     def getIssueBackground(self):
-        return ("Reported by the Bounty Recon companion extension "
-                "(lightweight check — always manually confirm).")
+        return self._background
 
     def getRemediationBackground(self):
-        return None
+        return self._remediation
 
     def getIssueDetail(self):
         return self._detail

@@ -54,6 +54,18 @@ No Java build, no Gradle, no `.jar` to compile.
 |---|---|---|
 | Out-of-band confirmation | **Collaborator-Everywhere-lite**: injects a unique Burp Collaborator payload into `X-Forwarded-For`, `Referer`, `X-Real-IP`, … on proxied traffic; **Poll interactions now** shows blind SSRF/XXE/pingback hits and maps each back to the header that triggered it | **Collaborator Everywhere** (requires Burp Pro) |
 | Races & high-speed sending | **Turbo-Intruder-lite**: right-click any request → **“Send N concurrent (race)”**; fires N copies together and reports the status/length distribution (an anomaly = likely race) | **Turbo Intruder** (true single-packet attack) |
+| Reveal what a redirect hides | **Follow 302→200 & reveal exposed**: right-click any request → follows the redirect chain (up to 6 hops), prints every hop's status, and scans each body for AWS/Google/Stripe keys, JWTs, private keys, bearer tokens, passwords, `Index of /`, and stack traces | — (unique to this extension) |
+
+### Every finding carries its own evidence
+When a check triggers, the raised Burp issue includes:
+- a **Reproduce block** — a copy-paste `curl -sSk -i …` that re-sends the exact
+  request so you *see* the `302`/`200` (add `-L` to follow the chain to the
+  final `200`);
+- a full **Background + Remediation** writeup on the Advisory tab (how to
+  confirm, how to report, how to fix).
+
+The long-form writeup for every finding type lives in
+[`WRITEUPS.md`](WRITEUPS.md).
 
 ---
 

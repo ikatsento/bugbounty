@@ -12,7 +12,14 @@ Added
   - *Testing:* Autorize-lite access-control/IDOR replay, CSRF-token passive
     check, ActiveScan++-lite insertion-point checks (SSTI / reflection anomaly).
   - *Exploitation & Validation:* Collaborator-Everywhere-lite OOB injection +
-    polling, Turbo-Intruder-lite concurrent/race sender.
+    polling, Turbo-Intruder-lite concurrent/race sender, and a
+    **Follow 302→200 & reveal exposed** action that walks the redirect chain
+    and scans each body for keys/JWTs/private-keys/dir-listings/stack-traces.
+  - Every raised issue now embeds a copy-paste **`curl -i` reproduce block**
+    (shows the 302/200) and a full **background + remediation writeup**;
+    long-form writeups per finding type live in `burp/WRITEUPS.md`.
+  - Access-control replay is redirect-aware: a low-priv `3xx` reads as
+    ENFORCED, a `200` as a bypass.
 
 Removed
 - **`--playwright`** — the flag, its unused `playwright` import, and the README
