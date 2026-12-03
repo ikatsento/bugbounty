@@ -57,3 +57,22 @@ def test_redirect_not_to_login_is_silent(monkeypatch):
     # A plain 302 to a non-auth path is benign edge normalisation, not a gate.
     monkeypatch.setattr(b, "http_get", _mk(302, "/en/home", bypass_ok=True))
     assert b.detect_nextjs_middleware_bypass("https://t/x") == []
+
+
+# ── /_next/image optimizer SSRF (differential) ───────────────────────────────
+def test_next_image_allowlist_enforced_is_safe(monkeypatch):
+    monkeypatch.setattr(b, "http_get", lambda *a, **k: (
+        400, {"content-type": "application/json"}, b'{"error":"url parameter is not allowed"}'))
+    assert b.detect_nextjs_image_ssrf("https://t") == []
+
+
+def test_next_image_open_optimizer_is_flagged(monkeypatch):
+    monkeypatch.setattr(b, "http_get", lambda *a, **k: (
+        200, {"content-type": "image/png"}, b"\x89PNG\r\n" + b"x" * 200))
+    f = b.detect_nextjs_image_ssrf("https://t")
+    assert f and f[0]["category"] == "ssrf" and "image optimizer" in f[0]["title"]
+
+
+def test_next_image_absent_is_silent(monkeypatch):
+    monkeypatch.setattr(b, "http_get", lambda *a, **k: (404, {"content-type": "text/html"}, b"<html>404</html>"))
+    assert b.detect_nextjs_image_ssrf("https://t") == []

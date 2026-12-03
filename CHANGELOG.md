@@ -1,5 +1,34 @@
 # Changelog
 
+## 5.6.1 — live-run fixes against a Next.js target (2026)
+
+Driven by a real `--profile aggressive` run against a Cloudflare-fronted Next.js
+(NextAuth) target.
+
+Fixed
+- **Bogus active-probe target / out-of-scope traffic.** `active_param_targets`
+  turned a relative endpoint (`api/features?fresh=1`) into `https://api/features`
+  (host `api`) and would have fired injection at a third-party host harvested from
+  JS (`adjara.atlassian.net`). Relatives now resolve against the base URL, and
+  every active target is **scope-gated to the target apex** — no injection ever
+  leaves scope, no dot-less bogus host is probed.
+- **Banner understated coverage.** The startup `Modules:` line now lists the v5.6
+  modules (access-bypass, tls-downgrade, xss, nextjs-bypass, nosqli-auth,
+  mass-assign, oauth-test, aspnet) instead of a stale hardcoded subset.
+
+Added
+- **Discovered 401/403 paths feed the Next.js detector.** The 60+ forbidden paths
+  content-discovery finds are now tested by CVE-2025-29927 (not just guessed
+  routes), which is where a real middleware bypass surfaces.
+- **Next.js image-optimizer SSRF** (`/_next/image?url=`): confirmed by the
+  allowlist-rejection differential (a `400 'url parameter is not allowed'` = safe;
+  an arbitrary host being fetched = open), OOB-upgradable. Medium.
+- **MANUAL §3b**: Next.js `_next/data` SSR-props / middleware-skip probe and
+  NextAuth `/api/auth/*` recipes (session leak, provider enum, `callbackUrl`
+  open-redirect).
+
+Tests 112 → 120 (scope/host resolution, image-optimizer differential).
+
 ## 5.6.0 — confirmed modern detectors + false-positive hardening (2026)
 
 Two fronts: new 2024–2026 techniques that **confirm before they claim**, and a
