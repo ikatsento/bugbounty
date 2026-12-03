@@ -1,5 +1,76 @@
 # Changelog
 
+## 5.6.0 — confirmed modern detectors + false-positive hardening (2026)
+
+Two fronts: new 2024–2026 techniques that **confirm before they claim**, and a
+pass over the heuristics that were emitting unconfirmed Medium+ findings.
+
+Added — new detectors (every one is gated by a real proof, not a banner)
+- **Next.js middleware auth bypass — CVE-2025-29927** (`--nextjs-bypass`, on in
+  `--full`/`--aggressive`/`--redteam`). Sends `x-middleware-subrequest` to
+  middleware-gated routes and reports **only** when a gated baseline (redirect to
+  login / 401 / 403) flips to a *distinct, non-login* 200 — and a **decoy header
+  value does NOT bypass** (control), so a flaky route can't false-fire. High.
+- **Web Cache Deception** (runs with the cache module, incl. `safe`). A dynamic
+  page served under a static-extension URL (`/acct/x.css`, `;x.css`, `%2e%2e`),
+  confirmed by body-match to the real page **and** cacheability (`Cache-Control`
+  public/max-age, `Age`, CDN cache-status) — with an SPA **catch-all guard** (a
+  random path signature) so the Flutter/Next fallback index can't trip it. Medium.
+- **Server-side prototype pollution — confirmed** via the Express `json spaces`
+  gadget (`--active`): pollute `Object.prototype['json spaces']=N` on one request,
+  then see a *clean* request's JSON re-indent to N. Near-zero FP.
+- **NoSQL login bypass** (`--nosqli-auth`, `--active`): JSON operator injection
+  (`{"$ne":null}`/`{"$gt":""}`) on login endpoints, confirmed by an auth-state
+  change — invalid-cred baseline fails, the operator payload returns a session/
+  token, and a `$eq`-to-garbage control also fails (else the endpoint accepts
+  anything and we abort). Critical.
+- **Mass assignment** (`--mass-assign`, needs `--active` + `--cookie-lowpriv`):
+  read → write privileged fields the UI never sends → re-read, firing only if a
+  privilege field actually flipped (before ≠ after == injected). Writes to YOUR
+  own low-priv test account. High.
+- **OAuth `redirect_uri` bypass** (`--oauth-test`): tampers `redirect_uri`
+  (foreign host, subdomain/userinfo/path tricks) on discovered authorize
+  endpoints; fires only when the Location host is *exactly* the attacker host.
+  High when the hop carries code/token, else Medium.
+- **ASP.NET surface** (`--aspnet`): `trace.axd` / `elmah.axd` confirmed by page
+  signature (not bare status) = High; `__VIEWSTATE` present = Low MAC-less
+  deserialization lead.
+- **SSRF → AWS IMDSv2**: the two-step token flow + gopher/encoding payloads added
+  to the metadata target set and the manual recipe (honestly manual — a plain
+  URL-param SSRF can't set the PUT/header IMDSv2 needs).
+
+Fixed — false positives removed (unconfirmed Medium+ downgraded to honest leads)
+- **SSRF "probe dispatched"** was **High** the instant the OOB callback was
+  injected, even though its own text said "no hit = not a finding". Now **Info**
+  until the listener fires (consistent with `detect_ssrf_params`).
+- **JWT `alg:none`** was **Critical** claiming "accepted" — acceptance was never
+  tested. Now **High + UNCONFIRMED** with a replay recipe; Critical only once the
+  server is shown to accept the stripped-signature token.
+- **JWT `jku`/`x5u`** was **High** on mere header presence (legitimate in many
+  OIDC setups). Now **Low** lead, matching `kid`.
+- **Server-side prototype pollution** was **High** on bare key-reflection in JSON
+  (any param-echoing endpoint tripped it). Now a **Low** lead unless the
+  behavioural `json spaces` oracle confirms it.
+
+Playbook / reporting
+- New **MANUAL playbook §3b — Modern & 2024–2026 techniques**: copy-paste
+  confirm-or-it-didn't-happen recipes for CVE-2025-29927, web cache deception,
+  server-side PP, HTTP request smuggling/desync, alg:none & RS→HS replay, mass
+  assignment/BOLA, and OAuth `redirect_uri`/`state`.
+- Every new finding carries its `command` verify line, an honest
+  `exploitation_for` verdict (yes/manual) with impact-proof steps, and MITRE/
+  OWASP/WSTG framework tags.
+
+Tests
+- +28 regressions (83 → 112): Next.js bypass (gated-flip fires, decoy aborts,
+  ungated/non-login silent), WCD (path-confusion fires, catch-all/real-asset/
+  non-cacheable silent), PP (json-spaces confirms, reflection=Low, stable=silent),
+  NoSQL bypass (operator confirms, accepts-anything aborts), mass assignment
+  (sticks=High, rejected/no-lowpriv silent), OAuth (foreign-host code=High,
+  rejected/non-authorize silent), ASP.NET (signature=High, 404-body/VIEWSTATE
+  handled), and the SSRF/JWT severity downgrades.
+- `http_get` now sends a body on any method (PUT/PATCH/DELETE), not just POST.
+
 ## 5.5.2 — method-tampering false-positive fix (2026)
 
 A second live run surfaced a new storm from the same heuristic family: **40×

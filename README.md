@@ -221,7 +221,29 @@ TLS (expiry, TLS 1.0/1.1, weak ciphers) · **CORS bypass matrix** · exposures
 SSTI · prototype pollution · race hints · IDOR · LFI/XXE surface · **cache poisoning** ·
 **outdated-JS-lib (retire.js-lite)** · entropy-gated JS secret scan · JWT audit ·
 Wayback + param mining · IDN homoglyph · CVE fingerprints · nuclei wrapper (OAST on) ·
-Dalfox/nuclei import · **AI 3-phase triage** · **AI attack plan**.
+Dalfox/nuclei import · **AI 3-phase triage** · **AI attack plan** ·
+**Next.js CVE-2025-29927** · **web cache deception** · **confirmed server-side
+prototype pollution** · **NoSQL login bypass** · **mass assignment (two-identity)** ·
+**OAuth redirect_uri** · **ASP.NET trace/elmah/ViewState**.
+
+**v5.6 — confirmed modern detectors + fewer false positives.** New,
+proof-gated checks: **Next.js middleware auth bypass (CVE-2025-29927)** via
+`--nextjs-bypass` (gated route → distinct 200, with a decoy-header control so a
+flaky route can't false-fire), **Web Cache Deception** (static-extension path
+confusion + cacheability, with an SPA catch-all guard), and **confirmed
+server-side prototype pollution** via the Express `json spaces` gadget
+(`--active`). Heuristic Medium+ findings that lacked confirmation were downgraded
+to honest leads — SSRF-dispatch (High → Info), JWT `alg:none` (Critical →
+High/unconfirmed), JWT `jku`/`x5u` (High → Low), and reflection-only prototype
+pollution (High → Low). Also new, all proof-gated: **NoSQL login bypass**
+(`--nosqli-auth`, operator injection confirmed by auth-state change + `$eq`
+control), **mass assignment** (`--mass-assign`, two-identity read→write→re-read,
+fires only if a privilege field sticks), **OAuth `redirect_uri` bypass**
+(`--oauth-test`, exact attacker-host match on the authorize redirect), and
+**ASP.NET surface** (`--aspnet`, signature-confirmed `trace.axd`/`elmah.axd` +
+`__VIEWSTATE` lead). New MANUAL playbook **§3b** adds copy-paste confirm-first
+recipes for these plus HTTP request smuggling, alg:none/RS→HS replay, and
+SSRF→AWS IMDSv2 (two-step token flow). Test suite 83 → 112.
 
 ---
 
