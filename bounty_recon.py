@@ -293,7 +293,7 @@ except ImportError:
     console = _C()
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.4.0"
+VERSION  = "5.5.0"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -787,6 +787,8 @@ HTTP_CFG = {
     "timeout":  TIMEOUT,
     "active":   False,  # gate for intrusive (injection) probes
     "verbose":  False,
+    "auth_headers":    {},  # primary identity: merged into every request
+    "lowpriv_headers": {},  # second identity for two-identity authz checks
 }
 
 class _RateLimiter:
@@ -818,7 +820,7 @@ _CLIENT = None
 _CLIENT_LOCK = __import__("threading").Lock()
 
 def configure_http(threads=None, rate=None, retries=None, timeout=None, active=None,
-                   verbose=None):
+                   verbose=None, auth_headers=None, lowpriv_headers=None):
     global _RL
     if threads is not None:  HTTP_CFG["threads"] = max(1, int(threads))
     if rate    is not None:  HTTP_CFG["rate"]    = float(rate)
@@ -826,6 +828,8 @@ def configure_http(threads=None, rate=None, retries=None, timeout=None, active=N
     if timeout is not None:  HTTP_CFG["timeout"] = int(timeout)
     if active  is not None:  HTTP_CFG["active"]  = bool(active)
     if verbose is not None:  HTTP_CFG["verbose"] = bool(verbose)
+    if auth_headers    is not None:  HTTP_CFG["auth_headers"]    = dict(auth_headers)
+    if lowpriv_headers is not None:  HTTP_CFG["lowpriv_headers"] = dict(lowpriv_headers)
     _RL = _RateLimiter(HTTP_CFG["rate"])
 
 def _get_client():
@@ -862,6 +866,11 @@ def http_get(url: str, headers: dict = None, follow: bool = True, timeout: int =
     unrecoverable failure (callers already wrap this in try/except)."""
     timeout = timeout or HTTP_CFG["timeout"]
     h = dict(BROWSER_HEADERS)
+    # Primary-identity auth headers (--cookie/--header) ride on every request;
+    # a per-call `headers` dict still wins, which is how the two-identity authz
+    # check swaps in the low-privilege identity.
+    if HTTP_CFG.get("auth_headers"):
+        h.update(HTTP_CFG["auth_headers"])
     if headers:
         h.update(headers)
     attempts = HTTP_CFG["retries"] + 1
@@ -1493,6 +1502,98 @@ def detect_race_candidates(base_url: str) -> list:
         pass
 
     return findings
+
+def confirm_race(url: str, n: int = 20, method: str = "GET", body: str = None) -> dict:
+    """Actually fire N identical requests concurrently and look for a race
+    window: inconsistent status codes or a response-length spread across
+    responses that *should* be identical. Returns a finding dict or None.
+
+    Upgrades the race module from keyword 'hints' to a server-verified signal;
+    gated behind --active because it sends a burst of real traffic."""
+    def _one(_i):
+        try:
+            st, _h, bdy = http_get(url, follow=False, timeout=10,
+                                   method=method, body=body)
+            return (st, len(bdy or b""))
+        except Exception:
+            return None
+    results = [r for _it, r in threaded_map(_one, range(n), workers=n,
+                                            label="race") if r]
+    if len(results) < max(5, n // 2):
+        return None  # too many failures to judge
+    statuses = {}
+    lengths = []
+    for st, ln in results:
+        statuses[st] = statuses.get(st, 0) + 1
+        lengths.append(ln)
+    spread = (max(lengths) - min(lengths)) if lengths else 0
+    distinct_2xx = sorted(s for s in statuses if 200 <= s < 300)
+    anomaly = len(statuses) > 1 or spread > 0
+    if not anomaly:
+        return None
+    dist = ", ".join("%s:%d" % (k, v) for k, v in sorted(statuses.items()))
+    return {
+        "severity": "Medium" if distinct_2xx else "Low",
+        "category": "race-condition",
+        "title": f"Race window confirmed — inconsistent responses under {n}x concurrency",
+        "url": url,
+        "evidence": f"status distribution {{{dist}}}; response-length spread {spread} bytes "
+                    f"across {len(results)} concurrent requests (identical requests should "
+                    f"return identical responses)",
+        "command": f"# reproduce: fire {n} parallel requests (Burp 'Send group in parallel' / "
+                   f"Turbo Intruder) at {url} and compare responses",
+        "remediation": "Serialize the critical section with a DB transaction + unique "
+                       "constraint / row lock, or an idempotency key, so concurrent "
+                       "requests cannot both pass the pre-condition.",
+    }
+
+
+def verify_access_two_identity(urls: list) -> list:
+    """Two-identity access-control / IDOR verification. Requests each URL with
+    the primary identity (default headers) and again with the low-privilege
+    identity, then diffs: if the low-priv response matches the privileged one
+    (same 2xx status, near-equal length), authorization is likely missing.
+
+    Only runs when --cookie-lowpriv supplied a second identity."""
+    low = HTTP_CFG.get("lowpriv_headers") or {}
+    if not low:
+        return []
+    findings = []
+
+    def _probe(url):
+        try:
+            hs, _h, hb = http_get(url, follow=False, timeout=10)           # primary
+            ls, _h2, lb = http_get(url, headers=low, follow=False, timeout=10)  # low-priv
+            return (url, hs, len(hb or b""), ls, len(lb or b""))
+        except Exception:
+            return None
+
+    for _u, res in threaded_map(_probe, urls[:60], label="authz"):
+        if not res:
+            continue
+        url, hs, hl, ls, ll = res
+        if ls in (301, 302, 303, 307, 308, 401, 403):
+            continue  # low-priv was correctly gated
+        if 200 <= hs < 300 and 200 <= ls < 300 and hl > 0:
+            diff = abs(hl - ll) / float(max(hl, 1))
+            if diff < 0.1:
+                findings.append({
+                    "severity": "High",
+                    "category": "access-control",
+                    "title": "Broken access control / IDOR — low-privilege identity "
+                             "reached a privileged resource",
+                    "url": url,
+                    "evidence": f"primary identity: {hs} ({hl} bytes); low-priv identity: "
+                                f"{ls} ({ll} bytes), {diff*100:.0f}% length difference. The "
+                                f"low-priv session was served near-identical content.",
+                    "command": f"# confirm: open both responses for {url}; verify the low-priv "
+                               f"body contains the privileged object, not a shared/empty page",
+                    "remediation": "Enforce server-side object-level authorization: verify the "
+                                   "authenticated principal may access the referenced object on "
+                                   "every request.",
+                })
+    return findings
+
 
 # ── NEW: IDOR candidate detector ─────────────────────────────────────────────
 def detect_idor_candidates(base_url: str) -> list:
@@ -2255,6 +2356,64 @@ def extract_endpoints_from_js(text: str) -> list:
         path = m.group(1).strip()
         if len(path) > 4 and not path.endswith(".js") and not path.endswith(".css"): endpoints.add(path)
     return sorted(endpoints)
+
+# Broader than API_ENDPOINT_PATTERN: absolute URLs and any rooted path that
+# looks like an endpoint. Used for SPA/Flutter bundles whose API strings don't
+# always start with /api, /v1, etc.
+ABS_URL_PATTERN  = re.compile(r'["\'`](https?://[a-zA-Z0-9\.\-]+(?::\d+)?/[^"\'`\s]{0,200})["\'`]')
+ROOTED_PATH_PATTERN = re.compile(r'["\'`](/[a-zA-Z0-9_][a-zA-Z0-9_\-/\.]{3,120})["\'`]')
+# Flutter web ships these well-known files; their presence fingerprints the stack.
+FLUTTER_BUNDLES = ["main.dart.js", "flutter_bootstrap.js", "flutter.js",
+                   "flutter_service_worker.js", "version.json",
+                   "assets/AssetManifest.json", "assets/FontManifest.json",
+                   "assets/NOTICES"]
+
+def extract_urls_from_js(text: str) -> tuple:
+    """Return (api_hosts, paths) harvested from a JS/Dart bundle. Broader than
+    extract_endpoints_from_js so it recovers the API surface of SPA/Flutter apps
+    where routes are client-side and invisible to an HTML crawler."""
+    hosts, paths = set(), set()
+    for m in ABS_URL_PATTERN.finditer(text):
+        u = m.group(1)
+        try:
+            netloc = urlparse("https://" + u.split("://", 1)[1]).netloc
+            if netloc:
+                hosts.add(netloc.lower())
+        except Exception:
+            pass
+    for m in ROOTED_PATH_PATTERN.finditer(text):
+        p = m.group(1)
+        if p.endswith((".js", ".css", ".png", ".svg", ".woff", ".woff2",
+                       ".ttf", ".map", ".ico", ".json")):
+            continue
+        paths.add(p)
+    return sorted(hosts), sorted(paths)
+
+def probe_spa_bundles(base_url: str) -> tuple:
+    """Detect a Flutter/SPA front end and return (stack, extra_js_urls). Probes
+    the well-known Flutter bundle paths that a plain <script src> crawl misses
+    (main.dart.js is loaded dynamically by flutter_bootstrap.js)."""
+    root = f"{urlparse(base_url).scheme}://{urlparse(base_url).netloc}"
+    found, stack = [], None
+    try:
+        _, _, body = http_get(base_url, timeout=10)
+        html = body.decode("utf-8", "replace")
+        if "flutter" in html.lower() or "main.dart.js" in html or "flutter_bootstrap" in html:
+            stack = "Flutter (web)"
+    except Exception:
+        html = ""
+    for name in FLUTTER_BUNDLES:
+        url = f"{root}/{name}"
+        try:
+            status, _, _ = http_get(url, timeout=8, method="GET")
+            if status == 200:
+                if stack is None:
+                    stack = "Flutter (web)"
+                if name.endswith(".js"):
+                    found.append(url)
+        except Exception:
+            continue
+    return stack, found
 
 def extract_nextjs_routes_and_chunks(base_url: str, html_text: str) -> tuple:
     routes, chunks = set(), set()
@@ -5055,6 +5214,15 @@ def main():
     ap.add_argument("--github-repo",          help="GitHub repo (owner/repo)")
     ap.add_argument("--github-token",         default=os.environ.get("GITHUB_TOKEN",""))
     ap.add_argument("--securitytrails-key",   default=os.environ.get("SECURITYTRAILS_API_KEY",""))
+    ap.add_argument("--cookie",               default="",
+                    help="Authenticated scanning: Cookie header sent on every request "
+                         "(e.g. 'session=abc; csrftoken=xyz'). Authorized targets only.")
+    ap.add_argument("--header",               action="append", default=[], dest="headers_extra",
+                    metavar="H", help="Extra request header 'Name: value' (repeatable), e.g. "
+                                      "--header 'Authorization: Bearer ...'")
+    ap.add_argument("--cookie-lowpriv",       default="", dest="cookie_lowpriv",
+                    help="Second (low-privilege) identity's Cookie. Enables the two-identity "
+                         "access-control / IDOR verification pass against discovered URLs.")
     ap.add_argument("--no-subdomains",        action="store_true")
     ap.add_argument("--out",                  default="")
     ap.add_argument("--out-dir",              default=".")
@@ -5105,8 +5273,29 @@ def main():
 
     # Configure the shared HTTP layer (connection pool, rate limit, retries, gate).
     # Unauthenticated by design: no cookies/session/auth headers are ever sent.
+    # Build the primary-identity header set from --cookie / --header, and the
+    # optional low-privilege identity from --cookie-lowpriv.
+    auth_headers = {}
+    if args.cookie:
+        auth_headers["Cookie"] = args.cookie
+    for raw in getattr(args, "headers_extra", []) or []:
+        if ":" in raw:
+            k, v = raw.split(":", 1)
+            auth_headers[k.strip()] = v.strip()
+    lowpriv_headers = {}
+    if getattr(args, "cookie_lowpriv", ""):
+        lowpriv_headers = dict(auth_headers)
+        lowpriv_headers["Cookie"] = args.cookie_lowpriv
+
     configure_http(threads=args.threads, rate=args.rate, retries=args.retries,
-                   timeout=args.timeout, active=args.active, verbose=args.verbose)
+                   timeout=args.timeout, active=args.active, verbose=args.verbose,
+                   auth_headers=auth_headers, lowpriv_headers=lowpriv_headers)
+    if auth_headers:
+        console.print(f"[dim]Authenticated mode: {len(auth_headers)} header(s) on every request"
+                      f"{' + low-priv identity for authz checks' if lowpriv_headers else ''}.[/dim]"
+                      if HAS_RICH else
+                      f"Authenticated mode: {len(auth_headers)} header(s)"
+                      f"{' + low-priv identity' if lowpriv_headers else ''}.")
 
     domain   = args.target.replace("https://","").replace("http://","").split("/")[0]
     base_url = args.url or f"https://{domain}"
@@ -5366,15 +5555,39 @@ def main():
 
     # 15. Race Conditions
     if args.race:
-        console.print("\n[bold]15. Race Condition Hints[/bold]" if HAS_RICH else "\n15. Race Conditions")
+        hdr = "15. Race Conditions" + (" + Live Confirmation" if args.active else " Hints")
+        console.print(f"\n[bold]{hdr}[/bold]" if HAS_RICH else f"\n{hdr}")
+        race_urls = []
         for url in scan_urls[:3]:
-            for rf in detect_race_candidates(url): all_findings.append(rf)
+            for rf in detect_race_candidates(url):
+                all_findings.append(rf)
+                race_urls.append(rf.get("url", url))
+        # --active: turn candidates into a server-verified finding by firing a
+        # concurrent burst and diffing responses.
+        if args.active:
+            for url in dict.fromkeys(race_urls or scan_urls[:3]):
+                rc = confirm_race(url, n=20)
+                if rc:
+                    all_findings.append(rc)
+                    console.print(f"  [red]race window confirmed[/red] at {url}"
+                                  if HAS_RICH else f"  race window confirmed at {url}")
 
     # 16. IDOR candidates
     if args.idor:
         console.print("\n[bold]16. IDOR Candidates[/bold]" if HAS_RICH else "\n16. IDOR")
         for url in scan_urls[:3]:
             for idf in detect_idor_candidates(url): all_findings.append(idf)
+
+    # 16b. Two-identity access-control / IDOR verification (needs --cookie-lowpriv)
+    if HTTP_CFG.get("lowpriv_headers"):
+        console.print("\n[bold]16b. Two-Identity Access-Control Verification[/bold]"
+                      if HAS_RICH else "\n16b. Two-Identity Authz")
+        authz_targets = list(dict.fromkeys(
+            scan_urls + [lh["url"] for lh in live][:20]))
+        vf = verify_access_two_identity(authz_targets)
+        console.print(f"  Replayed {min(len(authz_targets),60)} URL(s) with both identities; "
+                      f"{len(vf)} access-control issue(s)")
+        all_findings.extend(vf)
 
     # 17. LFI / XXE surface
     if args.lfi_xxe:
@@ -5412,10 +5625,27 @@ def main():
     if args.js:
         console.print("\n[bold]18. JS Secrets & Endpoints[/bold]" if HAS_RICH else "\n18. JS Secrets")
         js_urls = []
+        spa_hosts = set()
         for _hurl in cov_hosts[:8]:                 # collect JS across hosts, not just primary
             ju_list, nxt_routes = collect_js_urls(_hurl)
             js_urls.extend(ju_list)
             all_routes.update(nxt_routes)
+            # SPA/Flutter: recover bundles a plain <script src> crawl misses.
+            stack, spa_js = probe_spa_bundles(_hurl)
+            if stack:
+                js_urls.extend(spa_js)
+                console.print(f"  [cyan]{stack}[/cyan] detected at {_hurl} "
+                              f"→ harvesting {len(spa_js)} bundle(s)"
+                              if HAS_RICH else
+                              f"  {stack} detected at {_hurl} → {len(spa_js)} bundle(s)")
+                all_findings.append({
+                    "severity": "Info", "category": "spa-surface",
+                    "title": f"{stack} front end — API surface lives in JS bundles",
+                    "url": _hurl,
+                    "evidence": "Client-rendered app; routes/endpoints are not in HTML. "
+                                "Harvested bundles: " + ", ".join(spa_js[:5]),
+                    "command": f"curl -s {_hurl}/main.dart.js | grep -aoE 'https?://[A-Za-z0-9._-]+'",
+                    "remediation": "N/A — informational; drives deeper endpoint discovery."})
         js_urls = list(dict.fromkeys(js_urls))
         all_oauth = set()
         for ju in js_urls[:60]:
@@ -5423,11 +5653,32 @@ def main():
             all_endpoints.update(ep_list)
             try:
                 _, _, js_body = http_get(ju, timeout=8)
-                all_oauth.update(extract_oauth_and_redirects(js_body.decode("utf-8","replace")))
+                js_text = js_body.decode("utf-8","replace")
+                all_oauth.update(extract_oauth_and_redirects(js_text))
+                # Broader harvest for SPA/Flutter bundles (hosts + rooted paths).
+                b_hosts, b_paths = extract_urls_from_js(js_text)
+                spa_hosts.update(b_hosts)
+                all_endpoints.update(b_paths[:300])
             except Exception: pass
             for sf in sec_list:
                 all_findings.append({"severity":sf["severity"],"category":"js-secrets","title":f"Secret in JS: {sf.get('type',sf.get('detail',''))}","url":sf["url"],"command":sf.get("command",""),"evidence":f"{sf.get('detail','')} | Sample: {sf.get('sample','')}","remediation":sf.get("remediation","")})
         if all_oauth: result.oauth_params = sorted(list(all_oauth))
+        # Backend API hosts recovered from SPA bundles — prime testing targets.
+        ext_hosts = sorted(h for h in spa_hosts
+                           if domain not in h and not h.endswith((
+                               "googleapis.com", "gstatic.com", "google.com",
+                               "sentry.io", "cloudflare.com", "jsdelivr.net",
+                               "fonts.googleapis.com", "w3.org", "schema.org")))
+        if ext_hosts:
+            console.print(f"  Recovered {len(ext_hosts)} backend host(s) from JS bundles")
+            all_findings.append({
+                "severity": "Low", "category": "spa-surface",
+                "title": f"Backend API hosts referenced in client bundles ({len(ext_hosts)})",
+                "url": base_url,
+                "evidence": "\n".join(ext_hosts[:25]),
+                "command": "# Add in-scope hosts to the scan: bounty_recon.py -t <host> --full",
+                "remediation": "Confirm each host is in scope; they are the real attack surface "
+                               "of a client-rendered app and are often skipped by HTML crawlers."})
 
     # 19. Wayback + param mining
     if args.wayback or args.param_mine:

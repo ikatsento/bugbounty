@@ -1,5 +1,37 @@
 # Changelog
 
+## 5.5.0 — depth: authenticated mode, confirmed races, SPA/Flutter surface (2026)
+
+Addressed the "needs deeper checks" gap: the tool mapped surface well but was
+light on *confirmation*, blind without a session, and nearly blind against
+client-rendered (Flutter/SPA) apps.
+
+Added
+- **Optional authenticated mode** — `--cookie`, `--header` (repeatable), and
+  `--cookie-lowpriv`. The primary identity's headers ride on every request
+  through the shared scope-gated client; `--cookie-lowpriv` supplies a second
+  identity. Reverses the v4.6 "unauthenticated-only" limitation (opt-in; the
+  Playwright `--auth-state` flag stays gone).
+- **Two-identity access-control / IDOR verification** (section 16b) — replays
+  discovered URLs with both identities and diffs; a low-priv `2xx` matching the
+  privileged response is flagged **High** (real broken-access-control, not a
+  "candidate"). Runs only when `--cookie-lowpriv` is given.
+- **Confirmed race conditions** — with `--active`, the race module now fires a
+  20x concurrent burst at candidate endpoints and reports a server-verified
+  finding when responses diverge (status/length), instead of only keyword
+  "hints".
+- **SPA / Flutter endpoint harvesting** — the `--js` module now probes the
+  well-known Flutter bundles (`main.dart.js`, `flutter_bootstrap.js`,
+  `flutter_service_worker.js`, …) that a `<script src>` crawl misses, and uses a
+  broader extractor to recover backend **API hosts and paths** buried in the
+  compiled bundles. Emits the detected stack + recovered hosts as findings —
+  the key fix for client-rendered targets like `*.fluttercee.com`.
+
+Burp extension kept in sync
+- New passive check harvests API hosts/paths from JS & `main.dart.js` bundles
+  into **Show mined**, and raises an Info issue listing recovered Flutter
+  backend hosts.
+
 ## 5.4.0 — Burp Suite companion extension + dead-feature cleanup (2026)
 
 Added

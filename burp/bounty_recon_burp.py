@@ -48,6 +48,13 @@ EXT_NAME = "Bounty Recon (recon / testing / exploitation)"
 OOB_HEADERS = ["X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP",
                "Referer", "X-Originating-IP", "X-Client-IP", "Forwarded"]
 
+# SPA/Flutter endpoint harvesting: pull the hidden API surface out of JS/Dart
+# bundles whose routes never appear in HTML (mirrors the CLI's --js upgrade).
+JS_ABS_URL = re.compile(r"[\"'`](https?://[a-zA-Z0-9.\-]+(?::\d+)?/[^\"'`\s]{0,200})[\"'`]")
+JS_PATH    = re.compile(r"[\"'`](/[a-zA-Z0-9_][a-zA-Z0-9_\-/.]{3,120})[\"'`]")
+JS_STATIC_SUFFIX = (".js", ".css", ".png", ".svg", ".woff", ".woff2", ".ttf",
+                    ".map", ".ico", ".json", ".jpg", ".jpeg", ".gif")
+
 # Anti-CSRF token names the CSRF passive check treats as "protected".
 CSRF_TOKEN_HINTS = ["csrf", "xsrf", "_token", "authenticity_token",
                     "requestverificationtoken", "anti-forgery", "nonce"]
@@ -302,6 +309,8 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IProxyListener,
         # shared state
         self._seen_params = set()
         self._seen_headers = set()
+        self._spa_hosts = set()
+        self._spa_paths = set()
         self._state_lock = Lock()
 
         self._build_ui()
@@ -381,9 +390,16 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IProxyListener,
         with self._state_lock:
             params = sorted(self._seen_params)
             headers = sorted(self._seen_headers)
-        txt = ("# Parameter names seen (%d)\n%s\n\n# Header names seen (%d)\n%s"
+            spa_hosts = sorted(self._spa_hosts)
+            spa_paths = sorted(self._spa_paths)
+        txt = ("# Parameter names seen (%d)\n%s\n\n"
+               "# Header names seen (%d)\n%s\n\n"
+               "# SPA/Flutter backend hosts from JS bundles (%d)\n%s\n\n"
+               "# SPA/Flutter API paths from JS bundles (%d)\n%s"
                % (len(params), "\n".join(params),
-                  len(headers), "\n".join(headers)))
+                  len(headers), "\n".join(headers),
+                  len(spa_hosts), "\n".join(spa_hosts),
+                  len(spa_paths), "\n".join(spa_paths)))
         self._mined_area.setText(txt)
 
     # ---- Testing tab ------------------------------------------------------ #
@@ -617,7 +633,49 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IProxyListener,
             issues.extend(self._check_js_libs(baseRequestResponse) or [])
         except Exception as e:
             self._log("js-lib check error: %s" % e)
+        try:
+            issues.extend(self._check_spa_endpoints(baseRequestResponse) or [])
+        except Exception as e:
+            self._log("spa check error: %s" % e)
         return issues if issues else None
+
+    def _check_spa_endpoints(self, brr):
+        """Harvest API hosts/paths from JS & Flutter (main.dart.js) bundles so
+        the hidden surface of a client-rendered app shows up in 'Show mined'.
+        Raises one Info issue when a Flutter bundle yields backend hosts."""
+        resp = brr.getResponse()
+        if resp is None:
+            return None
+        info = self._helpers.analyzeRequest(brr)
+        url = info.getUrl().toString().lower()
+        analyzed = self._helpers.analyzeResponse(resp)
+        mime = (analyzed.getInferredMimeType() or "").lower()
+        if "script" not in mime and not url.split("?")[0].endswith(".js"):
+            return None
+        body = resp[analyzed.getBodyOffset():].tostring()
+        new_hosts = []
+        with self._state_lock:
+            for m in JS_ABS_URL.finditer(body):
+                try:
+                    host = m.group(1).split("://", 1)[1].split("/", 1)[0].lower()
+                except Exception:
+                    continue
+                if host and host not in self._spa_hosts:
+                    self._spa_hosts.add(host)
+                    new_hosts.append(host)
+            for m in JS_PATH.finditer(body):
+                p = m.group(1)
+                if not p.lower().endswith(JS_STATIC_SUFFIX):
+                    self._spa_paths.add(p)
+        if url.split("?")[0].endswith("main.dart.js") and new_hosts:
+            return [self._make_issue(
+                brr, "Flutter app backend hosts recovered from main.dart.js",
+                ("A Flutter (web) bundle referenced these backend hosts, which "
+                 "are the real API surface of this client-rendered app and are "
+                 "invisible to an HTML crawler: <b>%s</b>. Confirm scope, then "
+                 "test each directly." % ", ".join(sorted(new_hosts)[:25])),
+                "Information", "Firm", wkey="exposure")]
+        return None
 
     def _check_csrf(self, brr):
         info = self._helpers.analyzeRequest(brr)

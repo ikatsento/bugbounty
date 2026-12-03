@@ -40,6 +40,7 @@ No Java build, no Gradle, no `.jar` to compile.
 | Hidden params & headers | **Param Miner-lite**: passively collects every parameter and header name seen across traffic (“Show mined”) | **Param Miner** (for active guessing + cache-key probing) |
 | Readable API responses | **JSON (pretty)** message-editor tab — auto pretty-prints JSON request/response bodies | **JSON Beautifier** |
 | Vulnerable JS libraries | **Retire.js-lite** passive scanner check (jQuery, AngularJS, Lodash, Bootstrap, Handlebars, Moment) → raises an Issue | **Retire.js** |
+| Hidden API surface of SPA/Flutter apps | **SPA harvester**: passively pulls backend hosts + API paths out of every JS and `main.dart.js` bundle into **Show mined**; raises an Info issue listing Flutter backend hosts | **JS Link Finder** / **GAP** |
 
 ### 🧪 2. Testing
 | Capability | Bundled (this extension) | Official BApp to add |

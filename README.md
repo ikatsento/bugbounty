@@ -39,6 +39,15 @@ python3 bounty_recon.py -t target.com --profile aggressive \
 # Pick individual modules
 python3 bounty_recon.py -t target.com --js --graphql --waf --cache-poison --lib-versions
 
+# Authenticated scan + two-identity access-control/IDOR verification (v5.5)
+python3 bounty_recon.py -t target.com --full \
+    --cookie 'session=HIGHPRIV' \
+    --cookie-lowpriv 'session=LOWPRIV' --html
+
+# Client-rendered app (Flutter/SPA): --js now harvests main.dart.js for the
+# hidden API hosts/paths an HTML crawler can't see
+python3 bounty_recon.py -t cody.fluttercee.com --js --content --html
+
 # AI triage + attack plan on the findings (auto-detects Ollama/Groq/Anthropic)
 python3 bounty_recon.py -t target.com --profile safe --ai-triage --ai-plan
 ```
@@ -176,7 +185,9 @@ Individual `--<module>` flags still work and can be combined with any profile.
 | Flag | Purpose |
 |------|---------|
 | `--profile passive\|safe\|aggressive` | module bundle + safety posture |
-| `--active` | allow intrusive out-of-band probes |
+| `--active` | allow intrusive out-of-band probes (also enables **live race confirmation** — a 20× concurrent burst that proves a race window instead of only hinting) |
+| `--cookie 'k=v; ...'` / `--header 'Name: val'` | **authenticated scanning** (opt-in): sent on every request through the scope-gated client. Authorized targets only |
+| `--cookie-lowpriv 'k=v'` | second (low-privilege) identity → runs the **two-identity access-control / IDOR verification** pass (low-priv `2xx` matching the privileged response = High finding) |
 | `--threads N` / `--rate R` / `--retries N` / `--timeout S` | concurrency, global req/s cap, retry/backoff |
 | `--ssrf-callback URL` | OOB listener for active SSRF (needs `--active`) |
 | `--ai-triage` / `--ai-plan` | 3-phase AI triage / attack plan over findings |

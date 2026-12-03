@@ -25,8 +25,12 @@ def test_help_exits_zero_and_lists_new_flags():
     out = proc.stdout
     for flag in ("--access-bypass", "--tls-downgrade", "--sarif"):
         assert flag in out, f"{flag} missing from --help"
-    # login flags were removed in v4.6 (unauthenticated-only tool)
-    for gone in ("--cookie", "--auth-state"):
+    # v5.4: optional authenticated mode re-introduced (--cookie/--header/
+    # --cookie-lowpriv) for two-identity authz checks. The old Playwright-based
+    # --auth-state storage-state flag stays gone.
+    for flag in ("--cookie", "--header", "--cookie-lowpriv"):
+        assert flag in out, f"{flag} missing from --help"
+    for gone in ("--auth-state", "--playwright"):
         assert gone not in out, f"{gone} should have been removed"
 
 
