@@ -293,7 +293,7 @@ except ImportError:
     console = _C()
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.6.3"
+VERSION  = "5.6.4"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -4244,6 +4244,114 @@ def detect_oauth_redirect_uri(authorize_url: str) -> list:
     return findings
 
 
+_NEXTAUTH_CVE_LEADS = (
+    "Email homoglyph ATO (GHSA-7rqj-j65f-68wh): unicode look-alike chars for '@' bypass email validation then "
+    "normalise to the victim address → passwordless takeover. Fixed next-auth 4.24.15 / 5.0.0-beta.32.",
+    "Provider-confusion account linking (CVE-2026-73419): state/nonce/PKCE cookies not bound to the provider that "
+    "set them → link your provider to a victim account. Fixed @auth/core 0.41.3 / next-auth 4.24.15.",
+    "Nodemailer multi-'@' parsing (GHSA-5jpx-9hw9-2fx4): a crafted address delivers the magic-link to the attacker. "
+    "Fixed next-auth 4.24.12 / 5.0.0-beta.30.",
+    "Middleware SSRF (CVE-2025-57822): a middleware redirect that trusts a request header → server-side fetch; test "
+    "Host / X-Forwarded-Host with an OOB listener.",
+)
+
+
+def _loc_host(loc: str) -> str:
+    from urllib.parse import urlsplit
+    if loc.startswith("//"):
+        loc = "https:" + loc
+    return urlsplit(loc).netloc.lower().split("@")[-1].split(":")[0]
+
+
+def detect_nextauth(base_url: str) -> list:
+    """NextAuth / Auth.js (/api/auth/*) checks for a Next.js target.
+
+      • /api/auth/providers → confirms NextAuth + enumerates providers (Info).
+      • /api/auth/session  → a POPULATED session returned UNAUTHENTICATED = session
+        disclosure (High); an empty {} / {"user":null} is the correct logged-out
+        response and is NOT flagged.
+      • callbackUrl open-redirect → fires only when the signin flow 3xx-redirects to
+        an attacker host (exact netloc match) — a real phishing/token-landing bug.
+      • When NextAuth is confirmed, a Low lead lists the current auth-takeover CVEs
+        to test by hand (email flows can't be safely automated).
+    """
+    import json as _json
+    findings = []
+    root = base_url.rstrip("/")
+    is_nextauth = False
+
+    try:
+        st, h, b = http_get(root + "/api/auth/providers", follow=False, timeout=8)
+        txt = (b[:2000] or b"").decode("utf-8", "replace")
+        if st == 200 and "json" in norm_headers(h).get("content-type", "") \
+                and ('"signinUrl"' in txt or '"callbackUrl"' in txt or '"id"' in txt):
+            is_nextauth = True
+            findings.append({
+                "severity": "Info", "category": "nextauth", "url": root + "/api/auth/providers",
+                "title": "NextAuth detected — provider list exposed (/api/auth/providers)",
+                "evidence": f"Providers JSON: {txt[:200]} — maps the login/SSO surface to attack (OAuth, credentials, email).",
+                "command": f'curl -s "{root}/api/auth/providers"',
+                "remediation": "Expected behaviour; harden the flows behind it (see the CVE-lead finding).",
+            })
+    except Exception:
+        pass
+
+    try:
+        st, h, b = http_get(root + "/api/auth/session", follow=False, timeout=8)
+        txt = (b[:3000] or b"").decode("utf-8", "replace")
+        if st == 200 and "json" in norm_headers(h).get("content-type", ""):
+            is_nextauth = True
+            try:
+                obj = _json.loads(txt)
+            except Exception:
+                obj = None
+            if isinstance(obj, dict) and obj.get("user"):
+                findings.append({
+                    "severity": "High", "category": "nextauth", "url": root + "/api/auth/session",
+                    "title": "NextAuth session endpoint returns a POPULATED session unauthenticated",
+                    "evidence": (f"/api/auth/session returned a user object with no session cookie sent: {txt[:200]} "
+                                 f"— session/identity disclosure (confirm it isn't echoing YOUR request)."),
+                    "command": f'curl -s "{root}/api/auth/session"   # with NO cookies; a non-empty user = leak',
+                    "remediation": "Return an empty session to unauthenticated callers; never echo identity without a valid session.",
+                })
+    except Exception:
+        pass
+
+    done = False
+    for path in ("/api/auth/signin", "/login", "/signin"):
+        for ru in ("https://evil.example.org/cb", "//evil.example.org"):
+            u = f"{root}{path}?callbackUrl={quote(ru, safe='')}"
+            try:
+                st, h, _ = http_get(u, follow=False, timeout=8)
+            except Exception:
+                continue
+            loc = norm_headers(h).get("location", "") or ""
+            if st in (301, 302, 303, 307, 308) and _loc_host(loc) == "evil.example.org":
+                is_nextauth = True
+                findings.append({
+                    "severity": "Medium", "category": "oauth-redirect", "url": u,
+                    "title": "NextAuth callbackUrl open redirect — signin flow redirects to an attacker host",
+                    "evidence": (f"{path}?callbackUrl=<attacker> 302→ {loc[:140]} (Location host = evil.example.org). "
+                                 f"Phishing, and token/code landing if it carries the auth response."),
+                    "command": f'curl -si "{u}"',
+                    "remediation": "Validate callbackUrl against an exact same-origin/allow-list; reject absolute foreign + protocol-relative.",
+                })
+                done = True
+                break
+        if done:
+            break
+
+    if is_nextauth:
+        findings.append({
+            "severity": "Low", "category": "nextauth", "url": root + "/api/auth/",
+            "title": "NextAuth present — test current auth-takeover CVEs (UNCONFIRMED, manual)",
+            "evidence": "Known NextAuth/Auth.js takeover classes to verify by hand:\n  - " + "\n  - ".join(_NEXTAUTH_CVE_LEADS),
+            "command": "# see MANUAL §3b NextAuth block for the per-CVE steps",
+            "remediation": "Upgrade next-auth ≥4.24.15 (or Auth.js @auth/core ≥0.41.3) and nodemailer ≥7.0.7.",
+        })
+    return findings
+
+
 _ASPNET_AXD = [
     ("/trace.axd", ("application trace", "trace information", "requests to this application", "microsoft .net")),
     ("/elmah.axd", ("error log for", "elmah", "powered by elmah")),
@@ -4780,6 +4888,7 @@ FRAMEWORK_MAP = {
     "oauth-redirect":      ("T1550 Use Alternate Auth Material","A01:2021 Broken Access Control",   "WSTG-ATHZ-04"),
     "aspnet":              ("T1190 Exploit Public-Facing App",  "A05:2021 Security Misconfig",      "WSTG-CONF-02"),
     "waf-bypass":          ("T1562.001 Impair Defenses",        "A05:2021 Security Misconfig",      "WSTG-CONF-07"),
+    "nextauth":            ("T1550 Use Alternate Auth Material","A07:2021 Auth Failures",           "WSTG-ATHN-01"),
     "cve-feed":            ("T1595.002 Vulnerability Scanning", "A06:2021 Vulnerable Components",   "WSTG-INFO-09"),
 }
 
@@ -4894,6 +5003,21 @@ def exploitation_for(f: dict, domain: str) -> dict:
              "Walk every middleware-gated route you found (admin, dashboard, /api/* behind auth) with the header set.",
              "Impact proof = screenshot the protected page/data served WITHOUT a session, plus the decoy-header 403 "
              "side-by-side. Escalate severity to the sensitivity of what you reach (admin = Critical)."])
+
+    if cat == "nextauth":
+        t = (f.get("title", "")).lower()
+        if "session endpoint returns a populated" in t:
+            return _exp("yes", "Session/identity disclosure — another user's session object served to an "
+                               "unauthenticated request (PII, sometimes tokens).",
+                [f'curl -s "{url}" with NO cookies in a clean client — confirm it returns a REAL user, not your own echoed request.',
+                 "Screenshot the leaked user/email/token returned without authentication; note how fresh/valid it is."])
+        if "test current auth-takeover" in t:
+            return _exp("manual", "NextAuth takeover classes — each needs the email/OAuth flow, so verify by hand.",
+                ["Homoglyph: register with a unicode look-alike '@' that normalises to victim@domain; complete the magic-link flow.",
+                 "Provider-confusion: start a link with provider A, swap the callback to provider B; see if it links to the victim.",
+                 "Check the running next-auth version against the fixed versions before spending time."])
+        return _exp("no", "Provider enumeration / NextAuth fingerprint — context for the real auth bugs, not a bug itself.",
+            ["Map the providers, then attack the flows (callbackUrl, email, OAuth state) — report what you LAND."])
 
     if cat == "waf-bypass":
         return _exp("manual", "An ENABLER, not a standalone bug — the WAF rule is evadable, so now land a real "
@@ -6112,6 +6236,15 @@ curl -s {base_url}/api/auth/providers    # provider + callback enumeration
 curl -si "{base_url}/api/auth/signin?callbackUrl=https://evil.example.org"
 curl -si "{base_url}/login?callbackUrl=//evil.example.org"
 # CSRF-token + signin flow: /api/auth/csrf then POST /api/auth/callback/credentials
+# ── Known NextAuth/Auth.js takeover CVEs (check the running version first) ──
+# Homoglyph ATO (GHSA-7rqj-j65f-68wh): register with a unicode '@' look-alike that
+#   normalises to victim@domain, then complete the email magic-link → passwordless ATO.
+# Provider-confusion (CVE-2026-73419): state/nonce/PKCE not bound to provider — begin
+#   linking with provider A, swap the callback to provider B → link to victim.
+# Nodemailer multi-'@' (GHSA-5jpx-9hw9-2fx4): "victim@x.com,attacker@y.com" delivers
+#   the login link to you too. Middleware SSRF (CVE-2025-57822): Host/X-Forwarded-Host
+#   into a middleware redirect → server-side fetch (use an OOB listener).
+# Fixed: next-auth >=4.24.15 / @auth/core >=0.41.3 / nodemailer >=7.0.7.
 ```
 
 ### Web cache deception
@@ -6881,6 +7014,8 @@ def main():
                    and re.search(r"client_id|response_type", u, re.I)]
         for u in list(dict.fromkeys(oauth_c))[:12]:
             for of in detect_oauth_redirect_uri(u): all_findings.append(of)
+        for _h in cov_hosts[:3]:
+            for naf in detect_nextauth(_h): all_findings.append(naf)
 
     if getattr(args, "aspnet", False):
         console.print("\n[bold]19c-iv. ASP.NET Surface[/bold]" if HAS_RICH else "\n19c-iv. ASP.NET Surface")

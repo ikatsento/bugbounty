@@ -1,5 +1,24 @@
 # Changelog
 
+## 5.6.4 — NextAuth / Auth.js detector pack (2026)
+
+For Next.js targets that use NextAuth (next-auth / Auth.js), the common case on
+`*.vercel`-style and self-hosted Next apps.
+
+Added — `detect_nextauth` (runs in the `--oauth-test` section)
+- **/api/auth/providers** → confirms NextAuth and enumerates the login/SSO surface (Info).
+- **/api/auth/session** → **High** when a *populated* session is returned to an
+  unauthenticated request (identity/PII disclosure); an empty `{}` logged-out
+  response is correctly NOT flagged.
+- **callbackUrl open redirect** → fires only when the signin flow 3xx-redirects to
+  an attacker host (exact netloc match, protocol-relative aware).
+- **CVE leads** (Low, when NextAuth is confirmed): email homoglyph ATO
+  (GHSA-7rqj-j65f-68wh), provider-confusion account-linking (CVE-2026-73419),
+  nodemailer multi-`@` (GHSA-5jpx-9hw9-2fx4), middleware SSRF (CVE-2025-57822) —
+  with per-CVE manual steps added to MANUAL §3b and fixed-version guidance.
+
+Tests 132 → 138.
+
 ## 5.6.3 — evasive injection (layer 2) + Next.js data-route bypass (2026)
 
 Informed by current CVEs and WAF-evasion research (Next.js advisories;
