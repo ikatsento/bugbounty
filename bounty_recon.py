@@ -293,7 +293,7 @@ except ImportError:
     console = _C()
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.7.0"
+VERSION  = "5.7.1"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -2117,6 +2117,25 @@ def deep_ssrf_param(url: str, param: str, oob: str, active: bool) -> Optional[di
     return None
 
 
+_STATIC_ASSET_EXT = (".js", ".mjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg",
+                     ".ico", ".woff", ".woff2", ".ttf", ".eot", ".webp", ".avif", ".mp4",
+                     ".webm", ".pdf", ".zip", ".gz", ".txt", ".xml", ".wasm")
+# query-param names that are cache-busters / build ids, not injectable inputs — a
+# live run spammed SSRF probes on '?dpl=' across every /_next/static chunk.
+_CACHEBUSTER_PARAMS = {"dpl", "v", "ver", "version", "t", "ts", "_", "cb", "cache",
+                       "buildid", "build", "hash", "rev", "rand", "nocache", "cachebust"}
+
+
+def _is_static_asset(u: str) -> bool:
+    """A static asset (JS/CSS/image/font/…) whose query params are cache-busters,
+    not server-side-fetch sinks — never an injection target."""
+    from urllib.parse import urlsplit
+    p = urlsplit(u).path.lower()
+    if "/_next/static/" in p or "/static/chunks/" in p or p.endswith("/favicon.ico"):
+        return True
+    return any(p.endswith(ext) for ext in _STATIC_ASSET_EXT)
+
+
 def active_param_targets(result: "ScanResult", scan_urls: list, base_url: str,
                          max_urls: int = 40) -> list:
     """Collect parameterised URLs from the whole discovered surface.
@@ -2144,6 +2163,8 @@ def active_param_targets(result: "ScanResult", scan_urls: list, base_url: str,
             return None
         if not (host == tgt_host or host == apex or host.endswith("." + apex)):
             return None                            # out of scope — never active-probe a third party
+        if _is_static_asset(cand):
+            return None                            # static files (/_next/static/*.js?dpl=…) are not injectable sinks
         return cand
 
     def _add(u):
@@ -2190,6 +2211,8 @@ def run_deep_injection(targets: list, oob: str = "", active: bool = False,
             continue
         base_status, base_len = _body_len(url)
         for param in params[:max_params]:
+            if param.lower() in _CACHEBUSTER_PARAMS:
+                continue                           # cache-buster / build-id, not an injectable input
             key = (urlsplit(url).netloc + urlsplit(url).path, param)
             if key in tested:
                 continue
@@ -6395,7 +6418,10 @@ def run_external_recon(domain: str, base_url: str, deep: bool = False,
                                _run(["paramspider", "-d", domain, "--level", "2"], per_tool_timeout)))
 
     kept = [u for u in urls if _inscope(u)]
-    params = [u for u in kept if "?" in u and "=" in u.split("?", 1)[1]]
+    # parameterised, injectable URLs only — drop static assets (the /_next/static
+    # chunks whose '?dpl=' cache-buster is not a sink) so injection isn't spammed.
+    params = [u for u in kept
+              if "?" in u and "=" in u.split("?", 1)[1] and not _is_static_asset(u)]
 
     if deep and shutil.which("arjun"):
         seeds = list(dict.fromkeys([base_url] + [u.split("?")[0] for u in params]))[:4]

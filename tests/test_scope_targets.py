@@ -46,3 +46,39 @@ def test_bogus_absolute_host_is_dropped():
 def test_synthesised_urls_stay_in_scope():
     t = _targets(["https://adjara.atlassian.net/api"], params=["id", "q"])
     assert all(urlsplit(u).netloc.endswith("fluttercee.com") for u in t)
+
+
+# ── injection-surface hygiene: static assets + cache-buster params ───────────
+def test_is_static_asset():
+    assert b._is_static_asset("https://t/_next/static/chunks/x.js?dpl=abc")
+    assert b._is_static_asset("https://t/app.css?v=2")
+    assert b._is_static_asset("https://t/logo.png")
+    assert not b._is_static_asset("https://t/api/features?fresh=1")
+    assert not b._is_static_asset("https://t/search?q=1")
+
+
+def test_active_targets_drop_static_chunks():
+    r = b.ScanResult(target="t.com")
+    r.endpoints = [
+        "https://t.com/_next/static/chunks/a.js?dpl=zzz",   # static → dropped
+        "https://t.com/app.css?v=9",                         # static → dropped
+        "https://t.com/api/features?fresh=1",                # real → kept
+    ]
+    r.parameters = []
+    tgts = b.active_param_targets(r, ["https://t.com"], "https://t.com")
+    assert "https://t.com/api/features?fresh=1" in tgts
+    assert not any("/_next/static/" in u or u.endswith(".css?v=9") for u in tgts)
+
+
+def test_deep_injection_skips_cachebuster_param(monkeypatch):
+    # A non-static URL carrying ?dpl= must not get probed on that param.
+    calls = {"n": 0}
+    monkeypatch.setattr(b, "_body_len", lambda u: (200, 100))
+    def spy(url, param, *a, **k):
+        calls["n"] += 1
+        return None
+    monkeypatch.setattr(b, "deep_ssrf_param", lambda url, param, oob, active: spy(url, param))
+    for name in ("deep_sqli_param","deep_lfi_param","deep_nosqli_param","deep_open_redirect_param","deep_crlf_param","deep_cmdi_param"):
+        monkeypatch.setattr(b, name, lambda *a, **k: None)
+    b.run_deep_injection(["https://t.com/x?dpl=abc"], oob="", active=False)
+    assert calls["n"] == 0        # dpl skipped entirely

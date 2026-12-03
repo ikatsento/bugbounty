@@ -1,5 +1,20 @@
 # Changelog
 
+## 5.7.1 — injection-surface hygiene (2026)
+
+The v5.7.0 crawl worked (1 → 46 params tested) but started injecting into static
+assets: a live run spammed ~25 "SSRF probe dispatched on 'dpl'" on
+`/_next/static/chunks/*.js` — Vercel's deploy-id cache-buster, never a sink.
+
+Fixed
+- `_is_static_asset()` drops JS/CSS/map/image/font/… and `/_next/static/` from the
+  injection target set (`active_param_targets` + `run_external_recon` params), so
+  injection only hits real sinks.
+- `run_deep_injection` skips cache-buster / build-id param names (`dpl`, `v`, `t`,
+  `_`, `cb`, `buildid`, `hash`, …) even on non-static URLs.
+
+Tests 142 → 145.
+
 ## 5.7.0 — external-recon orchestration: the depth multiplier (2026)
 
 A live run exposed the real shallowness: "Deep Active Injection — Testing **1**
