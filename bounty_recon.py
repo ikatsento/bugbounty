@@ -249,7 +249,6 @@ Usage:
 
 Requirements:
   pip install httpx dnspython rich
-  playwright (optional): pip install playwright && playwright install chromium
   nuclei (optional):  go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
 """
 
@@ -293,14 +292,8 @@ except ImportError:
         def rule(self,t=""): print(f"\n{'='*55} {t}")
     console = _C()
 
-try:
-    from playwright.sync_api import sync_playwright
-    HAS_PLAYWRIGHT = True
-except ImportError:
-    HAS_PLAYWRIGHT = False
-
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.3.0"
+VERSION  = "5.4.0"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -4987,7 +4980,6 @@ def main():
     ap.add_argument("--cors-origin",          action="append", default=[], dest="cors_origins")
     ap.add_argument("--nuclei",               action="store_true", help="Run nuclei")
     ap.add_argument("--js",                   action="store_true", help="Scan JS files for secrets & endpoints")
-    ap.add_argument("--playwright",           action="store_true", help="Headless Playwright crawl")
     ap.add_argument("--s3",                   action="store_true", help="Check S3/GCS bucket permutations")
     ap.add_argument("--graphql",              action="store_true", help="Run GraphQL full audit")
     ap.add_argument("--waf",                  action="store_true", help="Fingerprint WAF vendor")
