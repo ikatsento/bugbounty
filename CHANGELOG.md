@@ -1,5 +1,28 @@
 # Changelog
 
+## 5.6.3 — evasive injection (layer 2) + Next.js data-route bypass (2026)
+
+Informed by current CVEs and WAF-evasion research (Next.js advisories;
+Intigriti "SSRF in Next.js"; PortSwigger/Quarkslab WAF-bypass taxonomy).
+
+Added
+- **Layer 2 — evasive injection** (`run_evasive_injection`, on with `--waf-bypass`
+  + `--active`). When the WAF **blocks** a real payload, it re-fires it through the
+  `waf_evade_mutations` matrix and confirms with the SAME oracles the deep engine
+  trusts: `/etc/passwd` bytes (LFI), DB-error signature (SQLi), evaluated product
+  (SSTI). Additive — only acts when the raw payload was blocked, so it never
+  double-reports or fires on an unblocked origin. Records the working encoding and
+  a ready `sqlmap --tamper` / curl repro. This is the "bypass it like I do in Burp,
+  automatically" piece.
+- **Next.js data-route auth bypass — CVE-2026-44573 class** (`detect_nextjs_data_bypass`,
+  in the `--nextjs-bypass` section). Extracts `buildId`, then for each gated route
+  requests `/_next/data/<buildId>/<route>.json`; fires only when the HTML route is
+  gated (login-redirect / 401 / 403) **and** the data route returns 200 with
+  `pageProps` — the protected page's SSR data served without the middleware auth.
+  Fed the content-discovery 401/403 paths. High.
+
+Tests 126 → 132.
+
 ## 5.6.2 — WAF payload-bypass engine (2026)
 
 The tool fingerprinted WAFs but gave up when one blocked a probe. Now it does
