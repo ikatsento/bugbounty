@@ -1,5 +1,31 @@
 # Changelog
 
+## 5.7.0 — external-recon orchestration: the depth multiplier (2026)
+
+A live run exposed the real shallowness: "Deep Active Injection — Testing **1**
+parameterised URL". The scanner mapped surface with its own light crawler while
+20 specialist tools sat installed and unused. Now it drives them, the way a manual
+hunt does — so injection tests hundreds of params, not one.
+
+Added — `run_external_recon` + `--crawl` (on in `--full`/`--deep`/aggressive/redteam)
+- Drives **katana** (JS-aware crawl), **gau** + **waybackurls** (historical URLs),
+  **paramspider** (param URLs, deep) and **arjun** (hidden-param brute on key
+  endpoints, deep). Each tool is bounded by a timeout and optional — a missing or
+  slow tool is skipped, never fatal.
+- Everything is **scope-filtered to the target apex** (no third-party hosts), then
+  merged into `result.endpoints`, so `active_param_targets` / deep injection /
+  evasive injection / reflected-XSS / SSTI all run across the *full* discovered
+  surface. Deep raises the injection cap 40 → 120.
+- New `3c. External Crawl + Param Discovery` section prints the surface it built.
+
+Changed
+- **WAF-bypass XSS** no longer reports the HTML-entity mutation as a "bypass": it
+  defeats the WAF but also neuters the payload (entities render as text, not
+  `<script>`), so it was a misleading enabler for the xss class. Still used for
+  classes where it preserves semantics.
+
+Tests 138 → 142.
+
 ## 5.6.4 — NextAuth / Auth.js detector pack (2026)
 
 For Next.js targets that use NextAuth (next-auth / Auth.js), the common case on

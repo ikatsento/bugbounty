@@ -293,7 +293,7 @@ except ImportError:
     console = _C()
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.6.4"
+VERSION  = "5.7.0"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -4604,6 +4604,11 @@ def detect_waf_bypass(base_url: str) -> list:
         if not blocked and bst not in _WAF_BLOCK_STATUS:
             continue                                   # raw wasn't blocked → nothing to bypass here
         for variant in waf_evade_mutations(canary)[1:]:
+            # HTML-entity encoding defeats the WAF but ALSO neuters an XSS payload
+            # (entities render as literal text, not <script>), so it's a misleading
+            # "bypass" for the xss class — skip it there.
+            if cls == "xss" and "&#x" in variant:
+                continue
             vurl = _raw_append(base_url, param, variant)
             try:
                 vst, vh, vbody = http_get(vurl, follow=False, timeout=8)
@@ -6345,6 +6350,74 @@ def generate_manual_playbook(result: "ScanResult", domain: str, base_url: str,
                         encoding="utf-8")
 
 
+def run_external_recon(domain: str, base_url: str, deep: bool = False,
+                       per_tool_timeout: int = 90, max_urls: int = 3000) -> dict:
+    """Drive the installed recon/crawl/param tools to build a real attack surface,
+    the way a manual /hunt does — so the injection engine tests HUNDREDS of params,
+    not the one the built-in crawler happened to find.
+
+    Runs (each only if present, each bounded by a timeout, a slow/missing one is
+    skipped and never fatal): katana (JS-aware crawl), gau + waybackurls
+    (historical URLs), paramspider (param URLs, deep), arjun (hidden-param brute on
+    key endpoints, deep). Everything is scope-filtered to the target apex.
+    """
+    import shutil, tempfile, os as _os, json as _json
+    from urllib.parse import urlsplit
+    apex = ".".join(domain.split(".")[-2:]) if domain.count(".") >= 1 else domain
+    urls = set()
+
+    def _inscope(u):
+        try:
+            h = urlsplit(u).netloc.split("@")[-1].split(":")[0].lower()
+        except Exception:
+            return False
+        return bool(h) and (h == domain or h == apex or h.endswith("." + apex))
+
+    def _run(cmd, timeout, stdin=None):
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=stdin)
+            return p.stdout or ""
+        except Exception:
+            return ""
+
+    if shutil.which("katana"):
+        out = _run(["katana", "-u", base_url, "-jc", "-kf", "all",
+                    "-d", "3" if deep else "2", "-c", "15", "-silent"], per_tool_timeout)
+        urls.update(l.strip() for l in out.splitlines() if l.startswith("http"))
+    if shutil.which("gau"):
+        urls.update(l.strip() for l in _run(["gau", "--threads", "5", "--subs", domain],
+                                            per_tool_timeout).splitlines() if l.startswith("http"))
+    if shutil.which("waybackurls"):
+        urls.update(l.strip() for l in _run(["waybackurls"], per_tool_timeout,
+                                            stdin=domain + "\n").splitlines() if l.startswith("http"))
+    if deep and shutil.which("paramspider"):
+        urls.update(re.findall(r"https?://[^\s'\"]+",
+                               _run(["paramspider", "-d", domain, "--level", "2"], per_tool_timeout)))
+
+    kept = [u for u in urls if _inscope(u)]
+    params = [u for u in kept if "?" in u and "=" in u.split("?", 1)[1]]
+
+    if deep and shutil.which("arjun"):
+        seeds = list(dict.fromkeys([base_url] + [u.split("?")[0] for u in params]))[:4]
+        for ep in seeds:
+            tf = tempfile.mktemp(suffix=".json")
+            _run(["arjun", "-u", ep, "-oJ", tf, "-t", "10"], per_tool_timeout)
+            try:
+                data = _json.loads(open(tf).read())
+                for _u, info in (data.items() if isinstance(data, dict) else []):
+                    for p in (info.get("params") or []):
+                        params.append(f"{ep}{'&' if '?' in ep else '?'}{p}=1")
+            except Exception:
+                pass
+            finally:
+                try:
+                    _os.unlink(tf)
+                except Exception:
+                    pass
+
+    return {"urls": kept[:max_urls], "params": list(dict.fromkeys(params))[:600]}
+
+
 def main():
     ap = argparse.ArgumentParser(
         description=f"bounty_recon.py v{VERSION} — Bug Bounty Passive Recon & Misconfiguration Scanner",
@@ -6388,6 +6461,8 @@ def main():
                     help="ASP.NET surface: trace.axd/elmah.axd exposure + __VIEWSTATE MAC-less lead")
     ap.add_argument("--waf-bypass",           action="store_true", dest="waf_bypass",
                     help="Prove which payload encodings slip past the WAF (case/encode/unicode/parser/space) (--active)")
+    ap.add_argument("--crawl",                action="store_true", dest="crawl",
+                    help="Drive katana/gau/waybackurls/paramspider/arjun to build the attack surface (depth multiplier)")
     ap.add_argument("--tls-downgrade",        action="store_true", dest="tls_downgrade",
                     help="Flag https endpoints that 3xx-redirect to cleartext http://")
     ap.add_argument("--content",              action="store_true",
@@ -6483,6 +6558,7 @@ def main():
         args.access_bypass = args.tls_downgrade = True
         args.nextjs_bypass = args.nosqli_auth = args.mass_assign = args.oauth_test = args.aspnet = True
         args.waf_bypass = True
+        args.crawl = True
         args.all_hosts = True
 
     # --full enables every module
@@ -6494,6 +6570,7 @@ def main():
         args.access_bypass = args.tls_downgrade = args.xss = True
         args.nextjs_bypass = args.nosqli_auth = args.mass_assign = args.oauth_test = args.aspnet = True
         args.waf_bypass = True
+        args.crawl = True
         args.manual = args.tools = args.deep = args.cve_feed = args.content = True
 
     # --deep needs the discovery modules to have something to test
@@ -6620,6 +6697,17 @@ def main():
     cov_hosts = scan_urls[:_host_cap]
     console.print(f"  → per-host modules will cover {len(cov_hosts)} host(s)"
                   if HAS_RICH else f"  covering {len(cov_hosts)} host(s)")
+
+    # 3c. External crawl + parameter discovery (katana/gau/waybackurls/paramspider/arjun).
+    # This is the depth multiplier: it builds the URL+param surface the injection
+    # engine then attacks, instead of testing only the built-in crawler's handful.
+    crawl_urls = []
+    if getattr(args, "crawl", False) or getattr(args, "deep", False):
+        console.print("\n[bold]3c. External Crawl + Param Discovery[/bold]" if HAS_RICH else "\n3c. External Crawl")
+        rec = run_external_recon(domain, base_url, deep=getattr(args, "deep", False))
+        crawl_urls = rec["urls"]
+        console.print(f"  Crawled {len(crawl_urls)} in-scope URL(s), {len(rec['params'])} parameterised "
+                      f"→ feeding the injection engine")
 
     # 4. WAF fingerprinting
     if args.waf:
@@ -6958,12 +7046,15 @@ def main():
             console.print(f"  Mined {len(all_params)} unique parameter name(s)")
 
     result.routes    = sorted(list(all_routes))
-    result.endpoints = sorted(list(all_endpoints))
+    # Merge the external-crawl surface so active_param_targets / deep injection test
+    # every discovered parameterised URL, not just the built-in crawler's few.
+    result.endpoints = sorted(set(all_endpoints) | set(crawl_urls))
 
     # 19b. DEEP active injection across the WHOLE discovered parameter surface
     if getattr(args, "deep", False):
         console.print("\n[bold]19b. Deep Active Injection[/bold]" if HAS_RICH else "\n19b. Deep Injection")
-        dtargets = active_param_targets(result, scan_urls, base_url)
+        dtargets = active_param_targets(result, scan_urls, base_url,
+                                        max_urls=120 if getattr(args, "deep", False) else 40)
         console.print(f"  Testing {len(dtargets)} parameterised URL(s) "
                       f"[{'ACTIVE: time/cmdi/OOB on' if args.active else 'safe: error/boolean/diff only'}]")
         for df in run_deep_injection(dtargets, oob=args.oob, active=args.active):
