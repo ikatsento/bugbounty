@@ -1,5 +1,30 @@
 # Changelog
 
+## 5.4.0 — clean findings-only terminal UI (dalfox/xssrush style) (2026)
+
+Made the tool *look* like a tool you'd share. The terminal no longer dumps a
+30-step wall of progress text; by default it shows only what matters.
+
+Added / changed
+- **Findings-only output by default.** A new output controller (`_UI`) suppresses
+  all per-phase/per-host progress chatter and instead draws a single **live
+  spinner status line** (on stderr) with the current phase and a running
+  severity tally. **Findings stream to stdout live** as they are discovered,
+  dalfox/xssrush-style, via a `LiveFindings` list that hooks every append/extend —
+  no module code had to change.
+- **ASCII banner** (`print_banner`) with version, target, profile, enabled
+  modules, and the authorised-targets warning.
+- **`-v` / `--verbose`** restores the full step-by-step log (every phase, every
+  host) for debugging, exactly like previous versions.
+- **Clean piping.** Status line is on stderr and auto-hides when stderr is not a
+  TTY, so `| tee` / `> file` capture only the findings. Findings are de-duplicated
+  in the live stream.
+- The end-of-run **detailed report view** (severity-sorted, with `↳ verify:` and
+  `🗺` framework lines), the severity chart, the summary and the report paths are
+  always shown regardless of quiet/verbose. Colour-coded severity throughout.
+
+No scanning logic changed — this release is purely presentation.
+
 ## 5.3.0 — deep coverage: every subdomain, every folder, exposed creds (2026)
 
 Addressed the core complaint that the scanner wasn't checking the whole site

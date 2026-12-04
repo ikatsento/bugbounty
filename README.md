@@ -47,6 +47,35 @@ python3 bounty_recon.py -t target.com --profile safe --ai-triage --ai-plan
 Everything is now **one file** — `bounty_recon.py`. The old `claude_hunter.py`
 and `artemis_triage.py` have been merged into it (`--ai-triage` / `--ai-plan`).
 
+### Clean, findings-only output (v5.4)
+
+By default the terminal stays quiet and reads like `dalfox` / `xssrush`: a banner,
+a single live spinner status line showing the current phase + a running
+severity tally, and **only the findings** streaming in as they are discovered —
+no 30-step wall of progress text.
+
+```
+    ____                  __        ____
+   / __ )____  __  ______  / /___  __ / __ \___  _________  ____
+  / __  / __ \/ / / / __ \/ __/ / / // /_/ / _ \/ ___/ __ \/ __ \
+ / /_/ / /_/ / /_/ / / / / /_/ /_/ // _, _/  __/ /__/ /_/ / / / /
+/_____/\____/\__,_/_/ /_/\__/\__, //_/ |_|\___/\___/\____/_/ /_/
+                            /____/
+  v5.4.0   recon · scan · AI-triage — for authorised targets only
+
+  🔴 Critical  SQL injection (error-based)        https://t.com/item?id=1
+  🟠 High      CORS reflects arbitrary origin      https://api.t.com/
+  🟡 Medium    Missing security headers (9)        https://t.com
+```
+
+- The spinner / status line goes to **stderr**; findings go to **stdout**, so
+  `... | tee hits.txt` or piping stays clean (status auto-hides when not a TTY).
+- Add **`-v` / `--verbose`** to see the full step-by-step log (every phase, every
+  host) like previous versions.
+- The end-of-run **detailed report view** (sorted by severity, with the `↳ verify:`
+  and `🗺` framework lines) always prints, followed by the severity chart and the
+  written report paths.
+
 `--html` now writes an **interactive dashboard** (v4.1): severity donut, stat tiles,
 live text/severity filtering, collapsible findings with copy-to-clipboard, and
 foldable recon sections (subdomains, live hosts, tech, params, WAF, AI plan). It's

@@ -253,7 +253,7 @@ Requirements:
   nuclei (optional):  go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
 """
 
-import sys, ssl, json, socket, asyncio, datetime, subprocess, argparse, re, os, warnings, base64
+import sys, ssl, json, socket, asyncio, datetime, subprocess, argparse, re, os, warnings, base64, shutil
 from urllib.parse import urljoin, urlparse, urlencode, parse_qs, urlunparse, quote, unquote
 from pathlib import Path
 from dataclasses import dataclass, field, asdict
@@ -278,20 +278,181 @@ try:
 except ImportError:
     HAS_DNS = False
 
+import re as _re_markup
+_RICH_TAG = _re_markup.compile(r"\[/?[a-zA-Z0-9 _#=\(\),\.]+?\]")
+def _strip_markup(s: str) -> str:
+    return _RICH_TAG.sub("", str(s))
+
 try:
     from rich.console import Console
     from rich.table import Table as RichTable
     from rich.panel import Panel
     from rich.progress import track
     from rich.bar import Bar
-    console = Console()
+    RAW = Console()
     HAS_RICH = True
 except ImportError:
     HAS_RICH = False
+    track = lambda it, *a, **k: it
     class _C:
-        def print(self,*a,**kw): print(*a)
-        def rule(self,t=""): print(f"\n{'='*55} {t}")
-    console = _C()
+        def print(self, *a, **kw):
+            print(_strip_markup(" ".join(str(x) for x in a)))
+        def rule(self, t=""):
+            print(f"\n{'='*60} {_strip_markup(t)}")
+    RAW = _C()
+
+
+class _UI:
+    """Output controller — a clean, findings-only stream by default (like dalfox
+    / xssrush), or the full step-by-step log with --verbose.
+
+      • progress / phase chatter -> an ephemeral spinner status line on stderr
+        (auto-suppressed when stderr is not a TTY, so piping stays clean)
+      • findings                 -> streamed to stdout, live, as they are found
+      • banner / summary / report-paths -> always shown
+
+    All the module code keeps calling ``console.print(...)`` for progress; that
+    object is routed here and shown only in --verbose mode, so nothing else had
+    to change to get the quiet look.
+    """
+    SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def __init__(self):
+        self.quiet = True
+        self._label = ""
+        self._spin = 0
+        self._seen = set()
+        self._tally = {}
+        self._status_on = False
+        self._tty = False
+        try:
+            self._tty = sys.stderr.isatty()
+        except Exception:
+            self._tty = False
+
+    def configure(self, quiet=True):
+        self.quiet = quiet
+
+    # ── ephemeral status line (stderr) ────────────────────────────────────────
+    def _tally_str(self):
+        order = [("Critical", "\033[31m"), ("High", "\033[33m"),
+                 ("Medium", "\033[93m"), ("Low", "\033[36m")]
+        parts = [f"{c}{self._tally[s]} {s[:4]}\033[0m"
+                 for s, c in order if self._tally.get(s)]
+        return ("  " + " ".join(parts)) if parts else ""
+
+    def _clear_status(self):
+        if self._status_on and self._tty:
+            sys.stderr.write("\r\033[2K")
+            sys.stderr.flush()
+        self._status_on = False
+
+    def _draw_status(self, msg):
+        if not (self.quiet and self._tty):
+            return
+        self._spin = (self._spin + 1) % len(self.SPIN)
+        frame = self.SPIN[self._spin]
+        try:
+            cols = shutil.get_terminal_size().columns
+        except Exception:
+            cols = 100
+        txt = _strip_markup(msg).replace("\n", " ")
+        line = f"\033[36m{frame}\033[0m {txt}{self._tally_str()}"
+        # crude width clamp (ignores the ANSI we added, close enough)
+        plain = f"{frame} {txt}"
+        if len(plain) > cols - 2:
+            txt = txt[: max(0, cols - 6)] + "…"
+            line = f"\033[36m{frame}\033[0m {txt}{self._tally_str()}"
+        sys.stderr.write("\r\033[2K" + line)
+        sys.stderr.flush()
+        self._status_on = True
+
+    # ── public API ────────────────────────────────────────────────────────────
+    def banner(self, lines):
+        self._clear_status()
+        for ln in lines:
+            RAW.print(ln)
+
+    def phase(self, label):
+        self._label = _strip_markup(label).lstrip("0123456789. ").strip()
+        if self.quiet:
+            self._draw_status(self._label)
+        else:
+            RAW.print(f"\n[bold cyan]▸ {label}[/bold cyan]"
+                      if HAS_RICH else f"\n▸ {label}")
+
+    def progress(self, msg):
+        """A progress/detail line (what the old bare console.print carried)."""
+        if self.quiet:
+            base = f"{self._label} — {_strip_markup(msg).strip()}" if self._label else _strip_markup(msg)
+            self._draw_status(base)
+        else:
+            RAW.print(msg)
+
+    def note(self, msg):
+        """Something worth keeping on screen even when quiet (warnings, paths)."""
+        self._clear_status()
+        RAW.print(msg)
+
+    def finding(self, f: dict):
+        """Stream a freshly-discovered finding, once, live."""
+        if not isinstance(f, dict):
+            return
+        sev = f.get("severity", "Info")
+        title = f.get("title") or f.get("detail") or f.get("header") or ""
+        url = f.get("url") or f.get("host") or ""
+        key = (sev, title, url)
+        if key in self._seen:
+            return
+        self._seen.add(key)
+        self._tally[sev] = self._tally.get(sev, 0) + 1
+        self._clear_status()
+        em = SEV_EMOJI.get(sev, "⚪")
+        col = {"Critical": "red", "High": "yellow", "Medium": "bright_yellow",
+               "Low": "cyan", "Info": "dim"}.get(sev, "white")
+        if HAS_RICH:
+            tail = f"  [dim]{url}[/dim]" if url else ""
+            RAW.print(f"  {em} [bold {col}]{sev:<8}[/bold {col}] {title}{tail}")
+        else:
+            tail = f"  {url}" if url else ""
+            RAW.print(f"  {em} {sev:<8} {title}{tail}")
+        # redraw the spinner under the finding so activity stays visible
+        if self._label:
+            self._draw_status(self._label)
+
+
+ui = _UI()
+
+
+class _GatedConsole:
+    """Drop-in for the old ``console``: every progress print the modules already
+    emit flows through the UI and is hidden unless --verbose is on."""
+    def print(self, *a, **kw):
+        ui.progress(" ".join(str(x) for x in a) if a else "")
+    def rule(self, t=""):
+        ui.progress(_strip_markup(t))
+
+console = _GatedConsole()
+
+
+class LiveFindings(list):
+    """A list of findings that streams each new entry to the UI the moment a
+    module appends it — so the terminal fills with findings live, dalfox-style,
+    without touching the ~100 append/extend call sites."""
+    def append(self, f):
+        super().append(f)
+        try:
+            ui.finding(f)
+        except Exception:
+            pass
+    def extend(self, it):
+        buf = list(it)
+        super().extend(buf)
+        for f in buf:
+            try:
+                ui.finding(f)
+            except Exception:
+                pass
 
 try:
     from playwright.sync_api import sync_playwright
@@ -300,7 +461,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.3.0"
+VERSION  = "5.4.0"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -3648,6 +3809,41 @@ def detect_js_lib_versions(base_url: str, extra_text: str = "") -> list:
     return findings
 
 # ── NEW: ASCII severity bar chart ─────────────────────────────────────────────
+_BANNER_ART = r"""    ____                  __        ____
+   / __ )____  __  ______  / /___  __ / __ \___  _________  ____
+  / __  / __ \/ / / / __ \/ __/ / / // /_/ / _ \/ ___/ __ \/ __ \
+ / /_/ / /_/ / /_/ / / / / /_/ /_/ // _, _/  __/ /__/ /_/ / / / /
+/_____/\____/\__,_/_/ /_/\__/\__, //_/ |_|\___/\___/\____/_/ /_/
+                            /____/"""
+
+def print_banner(domain, base_url, prof, mods_on, injection_on, active):
+    """dalfox/xssrush-style splash — shown once, always (even in quiet mode)."""
+    tag = "recon · scan · AI-triage — for authorised targets only"
+    modline = ", ".join(mods_on) if mods_on else "core only"
+    threads = HTTP_CFG.get("threads"); rate = HTTP_CFG.get("rate")
+    if HAS_RICH:
+        lines = [f"[bold cyan]{_BANNER_ART}[/bold cyan]"]
+        meta = (f"[dim]v{VERSION}[/dim]   [bold]{tag}[/bold]\n"
+                f"[cyan]Target [/cyan] [bold]{domain}[/bold]   "
+                f"[cyan]URL[/cyan] {base_url}   [cyan]Profile[/cyan] {prof}\n"
+                f"[cyan]Threads[/cyan] {threads}   [cyan]Rate[/cyan] {rate or 'unlimited'} r/s   "
+                f"[cyan]Modules[/cyan] {modline}")
+        if injection_on or active:
+            extra = ", ".join(injection_on) or "active probes"
+            meta += (f"\n[bold yellow]⚠ active/injection modules enabled:[/bold yellow] "
+                     f"{extra} [dim]— only scan targets you are authorised to test[/dim]")
+        ui.banner(lines)
+        RAW.print(meta)
+        RAW.print("")
+    else:
+        ui.banner([_BANNER_ART, f"v{VERSION}  {tag}",
+                   f"Target {domain} | URL {base_url} | Profile {prof}",
+                   f"Threads {threads} | Rate {rate or 'unlimited'} r/s | Modules {modline}"])
+        if injection_on or active:
+            ui.note(f"⚠ active/injection modules enabled — authorised targets only")
+        RAW.print("")
+
+
 def print_ascii_chart(findings: list):
     counts = {}
     for f in findings:
@@ -3655,15 +3851,22 @@ def print_ascii_chart(findings: list):
         counts[s] = counts.get(s,0) + 1
     total = max(len(findings), 1)
     bar_max = 30
-    print("\n📊 Severity Distribution")
-    print("─" * 50)
+    ui._clear_status()
+    bar_col = {"Critical":"red","High":"yellow","Medium":"bright_yellow",
+               "Low":"cyan","Info":"dim"}
+    RAW.print("\n[bold]📊 Severity Distribution[/bold]" if HAS_RICH else "\n📊 Severity Distribution")
+    RAW.print("─" * 50)
     for sev in ["Critical","High","Medium","Low","Info"]:
         c = counts.get(sev, 0)
         bar_len = int((c / total) * bar_max)
         bar = "█" * bar_len
         em = SEV_EMOJI.get(sev,"⚪")
-        print(f"  {em} {sev:<10} {bar:<30} {c}")
-    print("─" * 50)
+        if HAS_RICH:
+            col = bar_col.get(sev,"white")
+            RAW.print(f"  {em} {sev:<10} [{col}]{bar:<30}[/{col}] {c}")
+        else:
+            RAW.print(f"  {em} {sev:<10} {bar:<30} {c}")
+    RAW.print("─" * 50)
 
 # ── Report generation ─────────────────────────────────────────────────────────
 # ══════════════════════════════════════════════════════════════════════════════
@@ -4493,22 +4696,24 @@ def print_finding(f: dict):
     if fw and (fw.get("mitre","—") != "—" or fw.get("owasp","—") != "—"):
         parts = [p for p in [fw.get("mitre"), fw.get("owasp"), fw.get("wstg")] if p and p != "—"]
         fw_line = " · ".join(parts)
+    col = {"Critical":"red","High":"yellow","Medium":"bright_yellow",
+           "Low":"cyan","Info":"dim"}.get(sev,"white")
     if HAS_RICH:
-        console.print(f"  {em} [bold]{sev}[/bold] {t}")
-        if url: console.print(f"     [cyan]{url}[/cyan]")
-        if ev:  console.print(f"     [green]{ev}[/green]")
-        if vlabel: console.print(f"     [magenta]{vlabel}[/magenta] — {exp.get('impact','')}")
-        if fw_line: console.print(f"     [dim]🗺  {fw_line}[/dim]")
+        RAW.print(f"  {em} [bold {col}]{sev}[/bold {col}] {t}")
+        if url: RAW.print(f"     [cyan]{url}[/cyan]")
+        if ev:  RAW.print(f"     [green]{ev}[/green]")
+        if vlabel: RAW.print(f"     [magenta]{vlabel}[/magenta] — {exp.get('impact','')}")
+        if fw_line: RAW.print(f"     [dim]🗺  {fw_line}[/dim]")
         for s in steps[:4]:
-            console.print(f"     [yellow]↳[/yellow] {s}")
+            RAW.print(f"     [yellow]↳[/yellow] {s}")
     else:
-        print(f"  {em} [{sev}] {t}")
-        if url: print(f"     {url}")
-        if ev:  print(f"     {ev}")
-        if vlabel: print(f"     {vlabel} — {exp.get('impact','')}")
-        if fw_line: print(f"     🗺  {fw_line}")
+        RAW.print(f"  {em} [{sev}] {t}")
+        if url: RAW.print(f"     {url}")
+        if ev:  RAW.print(f"     {ev}")
+        if vlabel: RAW.print(f"     {vlabel} — {exp.get('impact','')}")
+        if fw_line: RAW.print(f"     🗺  {fw_line}")
         for s in steps[:4]:
-            print(f"     ↳ {s}")
+            RAW.print(f"     ↳ {s}")
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  AI TRIAGE  (folded in from the former claude_hunter.py + artemis_triage.py)
@@ -4775,17 +4980,18 @@ def check_external_tools(domain: str, org: str = "") -> list:
 def print_tool_audit(rows: list):
     present = [r for r in rows if r["installed"]]
     missing = [r for r in rows if not r["installed"]]
+    ui._clear_status()
     if HAS_RICH:
-        console.print(f"\n[bold]External tool audit[/bold] — "
-                      f"[green]{len(present)} installed[/green], [yellow]{len(missing)} missing[/yellow]")
+        RAW.print(f"\n[bold]External tool audit[/bold] — "
+                  f"[green]{len(present)} installed[/green], [yellow]{len(missing)} missing[/yellow]")
         for r in present:
-            console.print(f"  [green]✓[/green] {r['tool']:<16} [dim]{r['category']}[/dim]")
+            RAW.print(f"  [green]✓[/green] {r['tool']:<16} [dim]{r['category']}[/dim]")
         for r in missing:
-            console.print(f"  [yellow]✗[/yellow] {r['tool']:<16} [dim]{r['install']}[/dim]")
+            RAW.print(f"  [yellow]✗[/yellow] {r['tool']:<16} [dim]{r['install']}[/dim]")
     else:
-        print(f"\nExternal tools: {len(present)} installed, {len(missing)} missing")
-        for r in present: print(f"  ✓ {r['tool']} ({r['category']})")
-        for r in missing: print(f"  ✗ {r['tool']} — install: {r['install']}")
+        RAW.print(f"\nExternal tools: {len(present)} installed, {len(missing)} missing")
+        for r in present: RAW.print(f"  ✓ {r['tool']} ({r['category']})")
+        for r in missing: RAW.print(f"  ✗ {r['tool']} — install: {r['install']}")
 
 
 # Red-team chaining matrix: a lone finding that is "nothing" becomes reportable
@@ -5042,7 +5248,7 @@ def main():
     ap.add_argument("--rate",                 type=float, default=0.0, help="Global requests/sec cap (0 = unlimited)")
     ap.add_argument("--retries",              type=int, default=2, help="Retry attempts on transient network errors")
     ap.add_argument("--timeout",              type=int, default=TIMEOUT, help=f"Per-request timeout seconds (default {TIMEOUT})")
-    ap.add_argument("--verbose",              action="store_true", help="Show per-host errors during concurrent phases")
+    ap.add_argument("-v","--verbose",         action="store_true", help="Full step-by-step log (default shows only the banner, a live status line, and findings)")
     ap.add_argument("--html",                 action="store_true", help="Also write a self-contained HTML report")
     ap.add_argument("--no-exploit",           action="store_true", dest="no_exploit",
                     help="Do not attach exploitation plans / generate PoC files")
@@ -5115,6 +5321,8 @@ def main():
     # Unauthenticated by design: no cookies/session/auth headers are ever sent.
     configure_http(threads=args.threads, rate=args.rate, retries=args.retries,
                    timeout=args.timeout, active=args.active, verbose=args.verbose)
+    # Quiet, findings-only output by default (like dalfox); --verbose = full log.
+    ui.configure(quiet=not args.verbose)
 
     domain   = args.target.replace("https://","").replace("http://","").split("/")[0]
     base_url = args.url or f"https://{domain}"
@@ -5124,30 +5332,17 @@ def main():
     jp       = out_dir / f"{stem}.json"
 
     result = ScanResult(target=domain)
-    all_findings, all_passed = [], []
+    all_findings, all_passed = LiveFindings(), []
 
     # Injection modules are active-by-nature; warn so scope/authorisation is explicit.
     injection_on = [m for m in ["ssti","open_redirect","proto_pollution","cache_poison","waf"]
                     if getattr(args, m, False)] + (["ssrf-oob"] if (args.ssrf_callback and args.active) else [])
     prof = args.profile or ("full" if args.full else "core")
-    if HAS_RICH:
-        mods_on = [m for m in ["nuclei","js","s3","graphql","waf","ssrf","ssti","open_redirect",
-                               "proto_pollution","cache_poison","lib_versions","idor","race",
-                               "lfi_xxe","cve","idn","wayback","param_mine"] if getattr(args,m,False)]
-        warn = (f"\n[bold yellow]⚠ Active/injection modules enabled:[/bold yellow] {', '.join(injection_on)}"
-                if injection_on else "")
-        console.print(Panel(
-            f"[bold cyan]bounty_recon.py[/bold cyan] v{VERSION}  (profile: {prof})\n"
-            f"Target   : [bold]{domain}[/bold]\n"
-            f"Base URL : {base_url}\n"
-            f"Threads  : {HTTP_CFG['threads']}   Rate: {HTTP_CFG['rate'] or 'unlimited'} req/s   Retries: {HTTP_CFG['retries']}\n"
-            f"Modules  : {', '.join(mods_on) if mods_on else 'core only'}"
-            f"{warn}",
-            title=f"🔍 Bug Bounty Recon v{VERSION} — authorised targets only"))
-    else:
-        print(f"\n{'='*55}\nbounty_recon.py v{VERSION} | {domain} | profile={prof}\n{'='*55}")
-        if injection_on:
-            print(f"⚠ Active/injection modules enabled: {', '.join(injection_on)} — authorised targets only")
+    mods_on = [m for m in ["nuclei","js","s3","graphql","waf","ssrf","ssti","open_redirect",
+                           "proto_pollution","cache_poison","lib_versions","idor","race",
+                           "lfi_xxe","cve","idn","wayback","param_mine","deep","content",
+                           "access_bypass","xss"] if getattr(args,m,False)]
+    print_banner(domain, base_url, prof, mods_on, injection_on, args.active)
 
     # 0. External tool audit (needed for the manual playbook too)
     tool_rows = check_external_tools(domain, org=(args.github_repo or "").split("/")[0])
@@ -5156,13 +5351,13 @@ def main():
 
     # 1. Subdomains
     if not args.no_subdomains:
-        console.print("\n[bold]1. Subdomain Enumeration[/bold]" if HAS_RICH else "\n1. Subdomain Enumeration")
+        ui.phase("1. Subdomain Enumeration")
         result.subdomains = enum_subdomains(domain, args.securitytrails_key)
     else:
         result.subdomains = [domain]
 
     # 2. DNS + takeover
-    console.print("\n[bold]2. DNS + Takeover + IDN[/bold]" if HAS_RICH else "\n2. DNS")
+    ui.phase("2. DNS + Takeover + IDN")
     _sub_cap = 10000 if getattr(args, "all_hosts", False) else max(40, args.max_hosts * 3)
     dns_records = resolve_dns(result.subdomains[:_sub_cap])
     result.dns_records = dns_records
@@ -5182,7 +5377,7 @@ def main():
             all_findings.append(idn_f)
 
     # 3. Live hosts + tech
-    console.print("\n[bold]3. Live Hosts + Tech Fingerprint[/bold]" if HAS_RICH else "\n3. Live Hosts")
+    ui.phase("3. Live Hosts + Tech Fingerprint")
     _host_cap = 10000 if getattr(args, "all_hosts", False) else max(1, args.max_hosts)
     candidate = [h for h,r in dns_records.items() if r["live"]] or [domain]
     live = check_live(candidate[:max(_host_cap, 20)])
@@ -5207,7 +5402,7 @@ def main():
 
     # 4. WAF fingerprinting
     if args.waf:
-        console.print("\n[bold]4. WAF Fingerprinting[/bold]" if HAS_RICH else "\n4. WAF")
+        ui.phase("4. WAF Fingerprinting")
         for url in scan_urls[:3]:
             host = urlparse(url).netloc
             waf = fingerprint_waf(url)
@@ -5217,7 +5412,7 @@ def main():
                 all_findings.append({"severity":"Info","category":"waf","title":f"WAF detected: {waf['vendor']}","url":url,"evidence":f"Vendor: {waf['vendor']} | Confidence: {waf['confidence']}","command":f'curl -si "{url}?id=1\\x27OR\\x271=1"',"remediation":"WAF present — use bypass techniques listed in report"})
 
     # 5. Endpoint sweep
-    console.print("\n[bold]5. Sensitive Endpoint Sweep[/bold]" if HAS_RICH else "\n5. Endpoints")
+    ui.phase("5. Sensitive Endpoint Sweep")
     for url in cov_hosts:
         ep_f, ep_p = sweep_endpoints(url)
         for f in ep_f:
@@ -5232,7 +5427,7 @@ def main():
         all_passed.extend(ep_p)
 
     # 6. Security headers + cookies
-    console.print("\n[bold]6. Security Headers & Cookie Audit[/bold]" if HAS_RICH else "\n6. Headers + Cookies")
+    ui.phase("6. Security Headers & Cookie Audit")
     for url in cov_hosts:
         hf, hp = check_headers(url)
         # Consolidate all *missing* security headers for this host into ONE finding
@@ -5266,7 +5461,7 @@ def main():
         except Exception: pass
 
     # 7. TLS
-    console.print("\n[bold]7. TLS Check[/bold]" if HAS_RICH else "\n7. TLS")
+    ui.phase("7. TLS Check")
     tls_hosts = list({u.split("://")[1].split("/")[0] for u in scan_urls if "https" in u}) or [domain]
     for host in tls_hosts[:5]:
         tf, tp = check_tls(host)
@@ -5274,7 +5469,7 @@ def main():
         all_passed.extend(tp)
 
     # 8. CORS
-    console.print("\n[bold]8. CORS Check[/bold]" if HAS_RICH else "\n8. CORS")
+    ui.phase("8. CORS Check")
     sub_origins = [f"https://{s}" for s in result.subdomains[:5]]
     # CORS bypass matrix: arbitrary origin, null, trusted-prefix/suffix tricks,
     # and a bare sibling subdomain — the common reflected-origin weaknesses.
@@ -5307,20 +5502,20 @@ def main():
         all_findings.append(entry)
 
     # 9. JWKS / source maps
-    console.print("\n[bold]9. Exposure Check[/bold]" if HAS_RICH else "\n9. Exposures")
+    ui.phase("9. Exposure Check")
     for url in cov_hosts:
         for ef in check_exposures(url):
             all_findings.append({"severity":ef["severity"],"category":"exposure","title":ef["title"],"url":ef["url"],"command":ef["command"],"evidence":f"{ef.get('content_type','')} | {ef.get('snippet','')}","remediation":ef["remediation"]})
 
     # 9b. Spring Actuator secret extraction (env/configprops/heapdump)
-    console.print("\n[bold]9b. Spring Actuator Secrets[/bold]" if HAS_RICH else "\n9b. Actuator")
+    ui.phase("9b. Spring Actuator Secrets")
     for url in cov_hosts:
         for af in audit_actuator(url):
             all_findings.append(af)
 
     # 9c. Content discovery — hidden folders/files per host + secret extraction
     if getattr(args, "content", False):
-        console.print("\n[bold]9c. Content Discovery (hidden folders/files)[/bold]" if HAS_RICH else "\n9c. Content Discovery")
+        ui.phase("9c. Content Discovery (hidden folders/files)")
         cd_forbidden = []
         for url in cov_hosts:
             res = discover_content(url)
@@ -5339,86 +5534,86 @@ def main():
 
     # 10. GraphQL
     if args.graphql:
-        console.print("\n[bold]10. GraphQL Audit[/bold]" if HAS_RICH else "\n10. GraphQL")
+        ui.phase("10. GraphQL Audit")
         for gf in audit_graphql(primary): all_findings.append(gf)
 
     # 11. SSRF
     if args.ssrf or args.ssrf_callback:
-        console.print("\n[bold]11. SSRF Detection[/bold]" if HAS_RICH else "\n11. SSRF")
+        ui.phase("11. SSRF Detection")
         for url in scan_urls[:3]:
             for sf in detect_ssrf_params(url, args.ssrf_callback): all_findings.append(sf)
 
     # 12. Open Redirect
     if args.open_redirect:
-        console.print("\n[bold]12. Open Redirect Detection[/bold]" if HAS_RICH else "\n12. Open Redirect")
+        ui.phase("12. Open Redirect Detection")
         for url in scan_urls[:3]:
             for rf in detect_open_redirects(url): all_findings.append(rf)
 
     # 12b. Reflected-XSS surface (canary + metachar reflection matrix)
     if getattr(args, "xss", False):
-        console.print("\n[bold]12b. Reflected-XSS Surface[/bold]" if HAS_RICH else "\n12b. Reflected-XSS Surface")
+        ui.phase("12b. Reflected-XSS Surface")
         for url in scan_urls[:5]:
             for xf in detect_reflected_xss(url): all_findings.append(xf)
 
     # 13. SSTI
     if args.ssti:
-        console.print("\n[bold]13. SSTI Canary[/bold]" if HAS_RICH else "\n13. SSTI")
+        ui.phase("13. SSTI Canary")
         for url in scan_urls[:3]:
             for sf in detect_ssti(url): all_findings.append(sf)
 
     # 14. Prototype Pollution
     if args.proto_pollution:
-        console.print("\n[bold]14. Prototype Pollution[/bold]" if HAS_RICH else "\n14. Proto Pollution")
+        ui.phase("14. Prototype Pollution")
         for url in scan_urls[:3]:
             for pf in detect_prototype_pollution(url): all_findings.append(pf)
 
     # 15. Race Conditions
     if args.race:
-        console.print("\n[bold]15. Race Condition Hints[/bold]" if HAS_RICH else "\n15. Race Conditions")
+        ui.phase("15. Race Condition Hints")
         for url in scan_urls[:3]:
             for rf in detect_race_candidates(url): all_findings.append(rf)
 
     # 16. IDOR candidates
     if args.idor:
-        console.print("\n[bold]16. IDOR Candidates[/bold]" if HAS_RICH else "\n16. IDOR")
+        ui.phase("16. IDOR Candidates")
         for url in scan_urls[:3]:
             for idf in detect_idor_candidates(url): all_findings.append(idf)
 
     # 17. LFI / XXE surface
     if args.lfi_xxe:
-        console.print("\n[bold]17. LFI & XXE Surface[/bold]" if HAS_RICH else "\n17. LFI/XXE")
+        ui.phase("17. LFI & XXE Surface")
         for url in scan_urls[:3]:
             for lf in detect_lfi_xxe_surface(url): all_findings.append(lf)
 
     # 17b. Cache poisoning (Host-override reflection)
     if args.cache_poison:
-        console.print("\n[bold]17b. Cache Poisoning Probe[/bold]" if HAS_RICH else "\n17b. Cache Poisoning")
+        ui.phase("17b. Cache Poisoning Probe")
         for url in scan_urls[:3]:
             for cf in detect_cache_poisoning(url): all_findings.append(cf)
 
     # 17c. Outdated front-end libraries (retire.js-lite)
     if args.lib_versions:
-        console.print("\n[bold]17c. Outdated JS Libraries[/bold]" if HAS_RICH else "\n17c. Outdated Libs")
+        ui.phase("17c. Outdated JS Libraries")
         for url in scan_urls[:3]:
             for lf in detect_js_lib_versions(url): all_findings.append(lf)
 
     # 17d. Access-control bypass on 401/403 endpoints (path-norm + header spoof)
     if getattr(args, "access_bypass", False):
-        console.print("\n[bold]17d. Access-Control Bypass[/bold]" if HAS_RICH else "\n17d. Access-Control Bypass")
+        ui.phase("17d. Access-Control Bypass")
         ac_targets = list(dict.fromkeys(cov_hosts + [lh["url"] for lh in live]))
         for url in ac_targets:
             for bf in detect_access_control_bypass(url): all_findings.append(bf)
 
     # 17e. HTTPS → cleartext HTTP downgrade
     if getattr(args, "tls_downgrade", False):
-        console.print("\n[bold]17e. TLS Downgrade[/bold]" if HAS_RICH else "\n17e. TLS Downgrade")
+        ui.phase("17e. TLS Downgrade")
         for lh in live:
             for tf in detect_tls_downgrade(lh["url"]): all_findings.append(tf)
 
     # 18. JS secrets + endpoints
     all_endpoints, all_routes = set(), set()
     if args.js:
-        console.print("\n[bold]18. JS Secrets & Endpoints[/bold]" if HAS_RICH else "\n18. JS Secrets")
+        ui.phase("18. JS Secrets & Endpoints")
         js_urls = []
         for _hurl in cov_hosts[:8]:                 # collect JS across hosts, not just primary
             ju_list, nxt_routes = collect_js_urls(_hurl)
@@ -5439,7 +5634,7 @@ def main():
 
     # 19. Wayback + param mining
     if args.wayback or args.param_mine:
-        console.print("\n[bold]19. Wayback Machine + Param Mining[/bold]" if HAS_RICH else "\n19. Wayback")
+        ui.phase("19. Wayback Machine + Param Mining")
         wb_urls = fetch_wayback_params(domain)
         console.print(f"  Found {len(wb_urls)} historical parameterised URL(s)")
         all_endpoints.update(wb_urls[:200])
@@ -5454,7 +5649,7 @@ def main():
 
     # 19b. DEEP active injection across the WHOLE discovered parameter surface
     if getattr(args, "deep", False):
-        console.print("\n[bold]19b. Deep Active Injection[/bold]" if HAS_RICH else "\n19b. Deep Injection")
+        ui.phase("19b. Deep Active Injection")
         dtargets = active_param_targets(result, scan_urls, base_url)
         console.print(f"  Testing {len(dtargets)} parameterised URL(s) "
                       f"[{'ACTIVE: time/cmdi/OOB on' if args.active else 'safe: error/boolean/diff only'}]")
@@ -5467,13 +5662,13 @@ def main():
 
     # 20. S3
     if args.s3:
-        console.print("\n[bold]20. Cloud Storage Check[/bold]" if HAS_RICH else "\n20. Cloud Storage")
+        ui.phase("20. Cloud Storage Check")
         for sf in check_s3_buckets(domain):
             all_findings.append({"severity":sf["severity"],"category":"s3","title":f"Cloud storage: {sf['detail']}","url":f"https://{sf['bucket']}.s3.amazonaws.com","command":sf.get("command",""),"evidence":sf.get("snippet",""),"remediation":sf.get("remediation","")})
 
     # 21. GitHub
     if args.github_repo and args.github_token:
-        console.print("\n[bold]21. GitHub Recon[/bold]" if HAS_RICH else "\n21. GitHub")
+        ui.phase("21. GitHub Recon")
         import_findings = []
         headers = {"Authorization":f"token {args.github_token}","Accept":"application/vnd.github.v3+json"}
         for pat in ["password","secret","api_key","apikey","token"][:5]:
@@ -5487,7 +5682,7 @@ def main():
 
     # 22. nuclei
     if args.nuclei:
-        console.print("\n[bold]22. nuclei Scan[/bold]" if HAS_RICH else "\n22. nuclei")
+        ui.phase("22. nuclei Scan")
         for url in scan_urls[:3]:
             for n in run_nuclei(url, out_dir, include_cve=args.cve,
                                 update_templates=getattr(args, "update_templates", False)):
@@ -5496,13 +5691,13 @@ def main():
 
     # 23. CVE fingerprints
     if args.cve:
-        console.print("\n[bold]23. CVE Fingerprints[/bold]" if HAS_RICH else "\n23. CVE")
+        ui.phase("23. CVE Fingerprints")
         for url in cov_hosts:
             for cf in check_cve_fingerprints(url): all_findings.append(cf)
 
     # 23b. Live NVD CVE feed — fresh CVEs matched to detected technologies
     if getattr(args, "cve_feed", False):
-        console.print("\n[bold]23b. Live CVE Feed (NVD)[/bold]" if HAS_RICH else "\n23b. CVE Feed")
+        ui.phase("23b. Live CVE Feed (NVD)")
         feed = run_cve_feed(result)
         console.print(f"  {len(feed)} fresh CVE lead(s) from NVD for detected tech")
         for cf in feed: all_findings.append(cf)
@@ -5539,11 +5734,19 @@ def main():
         "passed":   len(all_passed),
     }
 
-    # Print
-    if HAS_RICH: console.rule("[bold red]FINDINGS")
-    else: print(f"\n{'='*55} FINDINGS")
-    for f in sorted(all_findings, key=lambda x: SEV_ORDER.get(x.get("severity","Info"),4)):
-        print_finding(f)
+    # Print — detailed, severity-sorted report view (findings also streamed live
+    # above as they were discovered). Always shown, even in quiet mode.
+    ui._clear_status()
+    if all_findings:
+        if HAS_RICH: RAW.rule(f"[bold red]FINDINGS ({len(all_findings)})")
+        else: RAW.print(f"\n{'='*60} FINDINGS ({len(all_findings)})")
+        for f in sorted(all_findings, key=lambda x: SEV_ORDER.get(x.get("severity","Info"),4)):
+            print_finding(f)
+    else:
+        if HAS_RICH: RAW.rule("[bold green]NO FINDINGS")
+        else: RAW.print(f"\n{'='*60} NO FINDINGS")
+        RAW.print("  [dim]Nothing reportable surfaced. Try --full / --deep, or --verbose to watch every phase.[/dim]"
+                  if HAS_RICH else "  Nothing reportable surfaced. Try --full / --deep, or --verbose.")
 
     # ASCII chart
     print_ascii_chart(all_findings)
@@ -5559,55 +5762,59 @@ def main():
         if args.ai_model:
             model = args.ai_model
         if provider == "none":
-            console.print("\n[yellow]⚠ AI triage requested but no provider found.[/yellow]\n"
-                          "  Ollama: brew install ollama && ollama pull llama3.2 && ollama serve\n"
-                          "  Groq:   export GROQ_API_KEY=gsk_...\n"
-                          "  Claude: export ANTHROPIC_API_KEY=sk-ant-..." if HAS_RICH else
-                          "\n⚠ AI triage requested but no provider found (set up Ollama/Groq/Anthropic).")
+            ui.note("\n[yellow]⚠ AI triage requested but no provider found.[/yellow]\n"
+                    "  Ollama: brew install ollama && ollama pull llama3.2 && ollama serve\n"
+                    "  Groq:   export GROQ_API_KEY=gsk_...\n"
+                    "  Claude: export ANTHROPIC_API_KEY=sk-ant-..." if HAS_RICH else
+                    "\n⚠ AI triage requested but no provider found (set up Ollama/Groq/Anthropic).")
         else:
             if args.ai_triage:
-                console.rule(f"[bold magenta]AI TRIAGE ({provider}/{model})") if HAS_RICH else print(f"\n=== AI TRIAGE ({provider}/{model})")
+                ui._clear_status()
+                RAW.rule(f"[bold magenta]AI TRIAGE ({provider}/{model})") if HAS_RICH else RAW.print(f"\n=== AI TRIAGE ({provider}/{model})")
                 result.ai_triage = run_ai_triage(all_findings, provider, model, args.ai_min_sev)
                 confirmed = [t for t in result.ai_triage if t.get("decision") == "CONFIRMED"]
-                console.print(f"  ✅ Confirmed: {len(confirmed)} | ❌ Rejected: "
-                              f"{sum(1 for t in result.ai_triage if t.get('decision')=='REJECTED')} | "
-                              f"⚠ Likely-FP: {sum(1 for t in result.ai_triage if t.get('decision')=='LIKELY_FP')}")
+                RAW.print(f"  ✅ Confirmed: {len(confirmed)} | ❌ Rejected: "
+                          f"{sum(1 for t in result.ai_triage if t.get('decision')=='REJECTED')} | "
+                          f"⚠ Likely-FP: {sum(1 for t in result.ai_triage if t.get('decision')=='LIKELY_FP')}")
                 for t in sorted(confirmed, key=lambda x: -x.get("cvss",0))[:5]:
-                    console.print(f"    🎯 CVSS {t.get('cvss',0):.1f} — {t.get('report_title') or t.get('title','')[:60]}")
+                    RAW.print(f"    🎯 CVSS {t.get('cvss',0):.1f} — {t.get('report_title') or t.get('title','')[:60]}")
             if args.ai_plan:
-                console.rule("[bold magenta]AI ATTACK PLAN") if HAS_RICH else print("\n=== AI ATTACK PLAN")
+                ui._clear_status()
+                RAW.rule("[bold magenta]AI ATTACK PLAN") if HAS_RICH else RAW.print("\n=== AI ATTACK PLAN")
                 result.ai_plan = ai_attack_plan(domain, all_findings, provider, model)
-                console.print(result.ai_plan[:600])
+                RAW.print(result.ai_plan[:600])
             if args.ai_analyze:
-                console.rule(f"[bold magenta]AI DEEP ANALYSIS ({provider}/{model})") if HAS_RICH else print(f"\n=== AI DEEP ANALYSIS ({provider}/{model})")
-                console.print("  (reviewing the whole scan for gaps the scanner missed…)")
+                ui._clear_status()
+                RAW.rule(f"[bold magenta]AI DEEP ANALYSIS ({provider}/{model})") if HAS_RICH else RAW.print(f"\n=== AI DEEP ANALYSIS ({provider}/{model})")
+                RAW.print("  (reviewing the whole scan for gaps the scanner missed…)")
                 result.ai_analysis = ai_deep_analysis(result, provider, model)
-                console.print(result.ai_analysis[:900])
+                RAW.print(result.ai_analysis[:900])
 
     s = result.summary
+    ui._clear_status()
     if HAS_RICH:
-        console.rule("[bold green]SUMMARY")
-        console.print(f"  🔴 Critical:{s['critical']}  🟠 High:{s['high']}  🟡 Medium:{s['medium']}  🔵 Low:{s['low']}  ✅ Passed:{s['passed']}")
+        RAW.rule("[bold green]SUMMARY")
+        RAW.print(f"  🔴 Critical:{s['critical']}  🟠 High:{s['high']}  🟡 Medium:{s['medium']}  🔵 Low:{s['low']}  ✅ Passed:{s['passed']}")
     else:
-        print(f"\nSUMMARY: Critical={s['critical']} High={s['high']} Medium={s['medium']} Low={s['low']} Passed={s['passed']}")
+        RAW.print(f"\nSUMMARY: Critical={s['critical']} High={s['high']} Medium={s['medium']} Low={s['low']} Passed={s['passed']}")
 
     generate_markdown(result, md_path)
-    console.print(f"\n📄 Markdown: {md_path}")
+    RAW.print(f"\n📄 Markdown: {md_path}")
     if args.manual:
         mp = out_dir / f"{stem}_MANUAL.md"
         generate_manual_playbook(result, domain, base_url, scan_urls, tool_rows, mp)
-        console.print(f"📄 Manual  : {mp}")
+        RAW.print(f"📄 Manual  : {mp}")
     if args.json:
         generate_json(result, jp)
-        console.print(f"📄 JSON    : {jp}")
+        RAW.print(f"📄 JSON    : {jp}")
     if args.html:
         hp = out_dir / f"{stem}.html"
         generate_html(result, hp)
-        console.print(f"📄 HTML    : {hp}")
+        RAW.print(f"📄 HTML    : {hp}")
     if args.sarif:
         sp = out_dir / f"{stem}.sarif"
         generate_sarif(result, sp)
-        console.print(f"📄 SARIF   : {sp}")
+        RAW.print(f"📄 SARIF   : {sp}")
 
     close_client()
 
