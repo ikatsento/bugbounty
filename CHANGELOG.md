@@ -1,5 +1,21 @@
 # Changelog
 
+## 5.6.1 — verification is now 3-tier (don't drop real leads) (2026)
+
+Fixed `--verified-only` nuking everything on a live target: an OOB SSRF and
+403/ACL-bypass candidates were marked unverified and hidden, leaving "NO
+FINDINGS" even though they're exactly what you report after a manual/OAST check.
+
+- Verification now returns three states instead of pass/fail:
+  **✓ CONFIRMED** (machine-proved — report now), **⚠ NEEDS REVIEW** (a genuine
+  lead to confirm by hand / on your OAST listener, then report), and
+  **✗ noise** (info / hardening / speculative — e.g. missing-header findings,
+  private buckets, tech-name-only CVE-feed matches).
+- `--verified-only` now keeps **confirmed + needs-review** and drops only the
+  noise. OOB SSRF → "check your listener"; access-bypass/CVE-fingerprint →
+  needs-review; `cve-feed` speculative matches → noise.
+- Run summary now reads `N confirmed, N to review, N noise`.
+
 ## 5.6.0 — auto-install tools + active finding verification (2026)
 
 Two capabilities: the tool can set itself up, and it can prove a finding is real

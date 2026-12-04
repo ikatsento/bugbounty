@@ -461,7 +461,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.6.0"
+VERSION  = "5.6.1"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -4861,83 +4861,106 @@ def _refetch_classify(url: str):
     return (st, body, (200 <= st < 300), "reachable" if 200 <= st < 300 else f"status {st}")
 
 
+# Info/hardening classes that are not reportable standalone → noise under --verified-only.
+VERIFY_INFO_NOISE = {"headers", "cookies", "tls", "dns-sec", "waf", "idn",
+                     "nuclei", "outdated-lib", "cors", "s3"}
+
+
 def verify_finding(f: dict, domain: str):
-    """Return (verified: bool, method: str, note: str) for one finding."""
+    """Return (status, method, note).
+    status ∈ {'confirmed', 'review', 'rejected'}:
+      confirmed — machine-proved, report now;
+      review    — a genuine lead that needs a manual / OOB check, then report;
+      rejected  — info / hardening / speculative / dead — not worth reporting."""
     cat = (f.get("category") or "").lower()
     exp = f.get("exploit") or {}
     verdict = exp.get("verdict")
+    sev = f.get("severity", "Info")
     url = f.get("url") or f.get("host") or ""
 
-    # 1) self-confirming active detectors → trust the exploitation verdict
+    # detector already said "not reportable alone" → noise
+    if verdict == "no":
+        return ("rejected", "verdict", "detector marked it not reportable on its own")
+
+    # 1) self-confirming active detectors
     if cat in VERIFY_SELF_CONFIRM:
         if verdict == "yes":
-            return (True, "detector-confirmed", "actively confirmed when detected")
-        if verdict == "manual":
-            return (False, "needs-manual", "lead only — manual proof needed before reporting")
-        return (False, "rejected", "detector did not confirm it")
+            return ("confirmed", "detector-confirmed", "actively confirmed at detection")
+        if cat == "ssrf":
+            return ("review", "needs-oob", "OOB probe dispatched — check your interactsh/OAST listener for the token")
+        return ("review", "needs-manual", "real lead — confirm by hand before reporting")
 
     # 2) exposed / grabbed resources → re-fetch and prove the content
     if cat in VERIFY_FETCH_CATS and isinstance(url, str) and url.startswith("http"):
         st, body, reachable, reason = _refetch_classify(url)
         if not reachable:
-            return (False, "unreachable", reason)
+            return ("rejected", "unreachable", reason)
         path = urlparse(url).path.lower()
         if ".git" in path:
             if body.startswith("ref:") or re.search(r"ref:\s*refs/", body):
-                return (True, "content", "live .git exposed (HEAD is a real git ref)")
+                return ("confirmed", "content", "live .git exposed (HEAD is a real git ref)")
             try:
                 base = url.split("/.git", 1)[0]
                 _, _, hb = http_get(base + "/.git/HEAD", timeout=8)
                 if hb.decode("utf-8", "replace").startswith("ref:"):
-                    return (True, "content", ".git/HEAD is a real git ref")
+                    return ("confirmed", "content", ".git/HEAD is a real git ref")
             except Exception:
                 pass
-            return (False, "soft-200", "200 but not a real git repo (looks like HTML)")
-        # does the served body still contain a real, non-placeholder secret?
+            return ("rejected", "soft-200", "200 but not a real git repo (looks like HTML)")
         try:
             secrets = scan_body_secrets(url, body.encode("utf-8", "replace"))
         except Exception:
             secrets = []
         secrets = [s for s in secrets if not _SECRET_PLACEHOLDER_RE.search(s.get("evidence", ""))]
         if secrets:
-            return (True, "content", f"{len(secrets)} live secret pattern(s) in the served body")
+            return ("confirmed", "content", f"{len(secrets)} live secret pattern(s) in the served body")
         if "actuator" in path or cat == "actuator":
             if re.search(r'"(password|secret|key|token|propertySources|activeProfiles|credentials)"', body, re.I):
-                return (True, "content", "actuator endpoint serves config / secret keys")
-            return (False, "soft-200", "actuator path reachable but body has no config/secret keys")
+                return ("confirmed", "content", "actuator endpoint serves config / secret keys")
+            return ("review", "reachable", "actuator path reachable — inspect it by hand for leaked config")
         if ".env" in path:
             if re.search(r"^[A-Z0-9_]{3,}\s*=\s*\S", body, re.M) and not _SECRET_PLACEHOLDER_RE.search(body):
-                return (True, "content", "served .env has real KEY=VALUE entries")
-            return (False, "soft-200", ".env path reachable but body is not a real env file")
+                return ("confirmed", "content", "served .env has real KEY=VALUE entries")
+            return ("rejected", "soft-200", ".env path reachable but body is not a real env file")
+        if cat == "cve-fingerprint":
+            return ("review", "fingerprint", "product fingerprinted — confirm the exact version / run the PoC")
         if cat in ("exposed-credential", "js-secrets"):
-            return (False, "no-live-secret", "reachable but no live secret re-matched (masked/placeholder?)")
-        if verdict == "yes":
-            return (True, "reachable", "sensitive resource is live and publicly reachable")
-        return (False, "needs-manual", "reachable but impact needs manual confirmation")
+            return ("review", "re-check", "secret seen at scan time but not re-matched live — verify by hand (may be masked)")
+        return ("review", "reachable", "sensitive resource reachable — confirm the impact by hand")
 
-    # 3) everything else → not actively verifiable here; defer to the verdict
+    # 3) everything else
+    if cat == "cve-feed":
+        return ("rejected", "speculative", "tech-name CVE match only — not version-confirmed; don't report as-is")
+    if cat == "access-bypass":
+        return ("review", "needs-manual", "ACL/403-bypass candidate — confirm the protected function is actually reached")
+    if cat in VERIFY_INFO_NOISE and sev in ("Info", "Low"):
+        return ("rejected", "info", "hardening / informational — not reportable standalone")
     if verdict == "yes":
-        return (True, "verdict", "exploitation verdict = confirmed")
+        return ("confirmed", "verdict", "exploitation verdict = confirmed")
     if verdict == "manual":
-        return (False, "needs-manual", "needs manual confirmation before reporting")
-    return (False, "not-verified", "no active verification available for this class")
+        return ("review", "needs-manual", "needs manual confirmation before reporting")
+    return ("rejected", "not-verified", "no signal that this is genuinely exploitable")
 
 
 def run_verification(findings: list, domain: str) -> list:
-    """Verify every finding in place: sets f['verified'] and f['verify']."""
+    """Verify every finding in place: sets f['verified'] (confirmed-only) and
+    f['verify'] = {status, method, note}."""
     total = len(findings)
     for i, f in enumerate(findings, 1):
         ui.progress(f"verifying {i}/{total}: {(f.get('title') or f.get('category') or '')[:48]}")
         try:
-            ok, method, note = verify_finding(f, domain)
+            status, method, note = verify_finding(f, domain)
         except Exception as e:
-            ok, method, note = (False, "error", f"verify error ({e.__class__.__name__})")
-        f["verified"] = bool(ok)
-        f["verify"] = {"ok": bool(ok), "method": method, "note": note}
-    v = sum(1 for f in findings if f.get("verified"))
+            status, method, note = ("review", "error", f"verify error ({e.__class__.__name__}) — check by hand")
+        f["verify"] = {"status": status, "method": method, "note": note}
+        f["verified"] = (status == "confirmed")
+    nc = sum(1 for f in findings if f["verify"]["status"] == "confirmed")
+    nr = sum(1 for f in findings if f["verify"]["status"] == "review")
+    nx = total - nc - nr
     ui._clear_status()
-    RAW.print(f"  [bold]Verified {v}/{total}[/bold] finding(s) as genuinely present / reportable."
-              if HAS_RICH else f"  Verified {v}/{total} finding(s).")
+    RAW.print(f"  [bold]Verification:[/bold] [green]{nc} confirmed[/green], "
+              f"[yellow]{nr} to review[/yellow], [dim]{nx} noise[/dim]"
+              if HAS_RICH else f"  Verification: {nc} confirmed, {nr} to review, {nx} noise")
     return findings
 
 
@@ -4961,12 +4984,16 @@ def print_finding(f: dict):
     vr = f.get("verify")
     vr_line = ""
     if vr is not None:
-        if vr.get("ok"):
-            vr_line = (f"[bold green]✓ VERIFIED[/bold green] [dim]({vr.get('method')})[/dim] — {vr.get('note')}"
-                       if HAS_RICH else f"✓ VERIFIED ({vr.get('method')}) — {vr.get('note')}")
+        status = vr.get("status", "review")
+        if status == "confirmed":
+            vr_line = (f"[bold green]✓ CONFIRMED[/bold green] [dim]({vr.get('method')})[/dim] — {vr.get('note')}"
+                       if HAS_RICH else f"✓ CONFIRMED ({vr.get('method')}) — {vr.get('note')}")
+        elif status == "review":
+            vr_line = (f"[bold yellow]⚠ NEEDS REVIEW[/bold yellow] [dim]({vr.get('method')})[/dim] — {vr.get('note')}"
+                       if HAS_RICH else f"⚠ NEEDS REVIEW ({vr.get('method')}) — {vr.get('note')}")
         else:
-            vr_line = (f"[yellow]○ unverified[/yellow] [dim]({vr.get('method')})[/dim] — {vr.get('note')}"
-                       if HAS_RICH else f"○ unverified ({vr.get('method')}) — {vr.get('note')}")
+            vr_line = (f"[dim]✗ noise ({vr.get('method')}) — {vr.get('note')}[/dim]"
+                       if HAS_RICH else f"✗ noise ({vr.get('method')}) — {vr.get('note')}")
     if HAS_RICH:
         RAW.print(f"  {em} [bold {col}]{sev}[/bold {col}] {t}")
         if url: RAW.print(f"     [cyan]{url}[/cyan]")
@@ -6115,13 +6142,15 @@ def main():
         ui.phase("Verification — re-testing findings")
         run_verification(all_findings, domain)
         if args.verified_only:
-            kept = [f for f in all_findings if f.get("verified")]
+            # keep what's reportable: machine-confirmed + genuine leads to review;
+            # drop only the info/hardening/speculative noise.
+            kept = [f for f in all_findings if f.get("verify", {}).get("status") in ("confirmed", "review")]
             dropped = len(all_findings) - len(kept)
             ui._clear_status()
-            RAW.print(f"  [dim]--verified-only: kept {len(kept)}, hid {dropped} unverified "
-                      f"(use --verify without --verified-only to see them)[/dim]"
+            RAW.print(f"  [dim]--verified-only: kept {len(kept)} reportable (confirmed + to-review), "
+                      f"hid {dropped} noise (use --verify alone to see everything)[/dim]"
                       if HAS_RICH else
-                      f"  --verified-only: kept {len(kept)}, hid {dropped} unverified")
+                      f"  --verified-only: kept {len(kept)} reportable, hid {dropped} noise")
             all_findings = kept
             result.findings = all_findings
 

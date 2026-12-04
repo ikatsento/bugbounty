@@ -57,17 +57,23 @@ It uses each tool's own `go install` / `pipx` / `brew` / `npm` command, fetches
 `gf` patterns, and (always) adds `~/go/bin` to PATH so Go tools are found even if
 you never exported it.
 
-**Only report what's real** — `--verify` re-tests every finding and tags it
-`✓ VERIFIED` / `○ unverified`; `--verified-only` hides the unverified ones:
+**Only report what's real** — `--verify` re-tests every finding and sorts it into
+three tiers; `--verified-only` keeps the reportable ones and drops the noise:
+
+| Tier | Meaning | Kept by `--verified-only`? |
+|------|---------|----------------------------|
+| **✓ CONFIRMED** | machine-proved (live `.git`/`.env`/secret, confirmed injection) | yes |
+| **⚠ NEEDS REVIEW** | genuine lead — confirm by hand / on your OAST listener, then report (OOB SSRF, 403/ACL bypass, CVE fingerprint) | yes |
+| **✗ noise** | info / hardening / speculative (missing headers, private buckets, tech-name-only CVE matches) | no |
+
 ```bash
 python3 bounty_recon.py -t target.com --redteam --active --verified-only \
     --ssrf-callback https://YOUR.oast.live --out-dir ./reports
 ```
 Exposed/grabbed resources (`.git`, `.env`, actuator, leaked secrets) are
 **re-fetched and content-proved** — a login redirect, 401/403, soft-404 or
-placeholder value is marked unverified and kept out of your report. Injection
-findings carry their detection-time confirmation. The verdict lands in the
-terminal *and* the JSON/MD/HTML reports. `--redteam` enables `--verify` for you.
+placeholder value drops them to noise. The verdict lands in the terminal *and*
+the JSON/MD/HTML reports. `--redteam` enables `--verify` for you.
 
 ### Clean, findings-only output (v5.4)
 
