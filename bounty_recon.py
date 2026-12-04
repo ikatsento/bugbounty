@@ -461,7 +461,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.6.1"
+VERSION  = "5.7.0"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -1321,8 +1321,12 @@ def detect_ssrf_params(base_url: str, ssrf_callback: str = "") -> list:
         # your out-of-band listener records a hit. Reported as Info, never High.
         if ssrf_callback and HTTP_CFG["active"]:
             probed = []
+            marker = _rand_marker("ssrfh")
+            cbhost = ssrf_callback.split("://", 1)[-1].strip("/")
             for param in list(dict.fromkeys(SSRF_PARAMS))[:12]:
-                probe_url = f"{base_url}{'&' if '?' in base_url else '?'}{param}={ssrf_callback}"
+                # token in the sub-domain so BOTH DNS and HTTP interactions correlate
+                cb = f"http://{marker}.{cbhost}/{marker}"
+                probe_url = f"{base_url}{'&' if '?' in base_url else '?'}{param}={cb}"
                 try:
                     http_get(probe_url, timeout=5, follow=False)
                     probed.append(param)
@@ -1334,6 +1338,7 @@ def detect_ssrf_params(base_url: str, ssrf_callback: str = "") -> list:
                     "category": "ssrf",
                     "title": "SSRF OOB probes dispatched — confirm out-of-band",
                     "url": base_url,
+                    "oob_token": marker,
                     "evidence": (f"Injected callback into params: {', '.join(probed)}. "
                                  "This is NOT a vulnerability until your listener records a hit."),
                     "command": "# Watch your interactsh / Burp Collaborator listener for hits from the target",
@@ -2191,9 +2196,9 @@ def deep_ssrf_param(url: str, param: str, oob: str, active: bool) -> Optional[di
     """SSRF — OOB callback (active) else flag metadata-reachable param as a lead."""
     if active and oob:
         marker = _rand_marker("ssrf")
-        cb = oob.rstrip("/") + "/" + marker
-        if not cb.startswith("http"):
-            cb = "http://" + cb
+        cbhost = oob.split("://", 1)[-1].strip("/")
+        # token in the sub-domain so BOTH DNS and HTTP interactions correlate
+        cb = f"http://{marker}.{cbhost}/{marker}"
         try:
             http_get(_set_param(url, param, cb), timeout=10)
         except Exception:
@@ -2201,6 +2206,7 @@ def deep_ssrf_param(url: str, param: str, oob: str, active: bool) -> Optional[di
         return {"severity": "High", "category": "ssrf",
                 "title": f"SSRF probe dispatched on '{param}' — check OOB listener",
                 "url": _set_param(url, param, cb),
+                "oob_token": marker,
                 "detail": f"Injected OOB callback into '{param}'. A hit on {oob} for token {marker} "
                           "CONFIRMS SSRF; no hit = not confirmed (not a finding on its own).",
                 "command": f'curl -s "{_set_param(url, param, cb)}"   # watch interactsh/Collaborator for {marker}',
@@ -4826,6 +4832,107 @@ apply();
     out_path.write_text(doc, encoding="utf-8")
 
 # ══════════════════════════════════════════════════════════════════════════════
+#  OOB LISTENER — own an interactsh session so blind SSRF/RCE/XXE can be CONFIRMED
+#  by the scanner itself (it controls the OAST domain and polls the interactions).
+# ══════════════════════════════════════════════════════════════════════════════
+class OOBListener:
+    def __init__(self):
+        self.proc = None
+        self.domain = ""
+        self.logfile = ""
+        self.enabled = False
+        self._cache = ""
+
+    def start(self) -> bool:
+        exe = shutil.which("interactsh-client")
+        if not exe:
+            return False
+        self.logfile = os.path.join(tempfile.gettempdir(), f"bbrecon_oast_{os.getpid()}.jsonl")
+        try:
+            self.proc = subprocess.Popen([exe, "-json", "-o", self.logfile, "-v"],
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        except Exception:
+            return False
+        import time as _t
+        t0 = _t.time()
+        while _t.time() - t0 < 25:
+            if self.proc.poll() is not None:
+                break
+            line = self.proc.stdout.readline()
+            if not line:
+                continue
+            m = re.search(r"([a-z0-9]+\.oast\.[a-z]+)", line)
+            if m:
+                self.domain = m.group(1)
+                self.enabled = True
+                import threading
+                threading.Thread(target=self._drain, daemon=True).start()
+                return True
+        return False
+
+    def _drain(self):
+        try:
+            for _ in self.proc.stdout:
+                pass
+        except Exception:
+            pass
+
+    def settle(self, seconds: int = 12):
+        """Give late callbacks time to arrive, then snapshot the interaction log."""
+        import time as _t
+        _t.sleep(max(0, seconds))
+        try:
+            with open(self.logfile, "r", errors="replace") as fh:
+                self._cache = fh.read()
+        except Exception:
+            self._cache = ""
+
+    def hit(self, token: str) -> bool:
+        return bool(token) and token in self._cache
+
+    def stop(self):
+        try:
+            if self.proc:
+                self.proc.terminate()
+        except Exception:
+            pass
+
+
+OOB = OOBListener()
+
+
+def _looks_like_login(body: str) -> bool:
+    b = (body or "")[:6000].lower()
+    return ('type="password"' in b or "type='password'" in b
+            or ("sign in" in b and "<form" in b) or ("log in" in b and "<form" in b))
+
+
+def _confirm_access_bypass(f: dict):
+    """Follow a 403→3xx 'bypass candidate' and decide if it really reaches
+    protected content. Returns (status, method, note)."""
+    url = f.get("url") or ""
+    title = (f.get("title") or "").lower()
+    if "200 content" in title or "(200" in title:
+        return ("confirmed", "content", "variant served HTTP 200 with distinct content (confirmed twice at detection)")
+    if not url.startswith("http"):
+        return ("review", "needs-manual", "confirm by hand")
+    try:
+        st, h, b = http_get(url, follow=True, timeout=10)
+    except Exception as e:
+        return ("review", "needs-manual", f"could not auto-follow ({e.__class__.__name__}) — check by hand")
+    body = (b or b"").decode("utf-8", "replace")
+    if st in (401, 403):
+        return ("rejected", "redirect-dead", f"following the flip lands on {st} again — not a real bypass (just path normalisation)")
+    if st == 404:
+        return ("rejected", "redirect-dead", "following the flip lands on 404 — no protected content reached")
+    if _looks_like_login(body):
+        return ("rejected", "login", "following the flip lands on a login page — not a bypass")
+    if 200 <= st < 300 and len(body) > 300:
+        return ("review", "reached-200", f"following the flip reaches HTTP {st} ({len(body)}B) — inspect it is the protected content, then report")
+    return ("rejected", "no-content", f"flip leads to HTTP {st} with no real content — normalisation redirect, not a bypass")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 #  VERIFICATION — actively re-test each finding and decide if it is genuinely
 #  present / legit, so you report only confirmed findings. "Untested = unused."
 # ══════════════════════════════════════════════════════════════════════════════
@@ -4882,12 +4989,25 @@ def verify_finding(f: dict, domain: str):
     if verdict == "no":
         return ("rejected", "verdict", "detector marked it not reportable on its own")
 
-    # 1) self-confirming active detectors
+    # SSRF: if we own the OOB listener, a callback for this finding's token = proof
+    if cat == "ssrf":
+        token = f.get("oob_token")
+        if OOB.enabled and token:
+            if OOB.hit(token):
+                return ("confirmed", "oob-callback", f"our OAST listener received a callback for token {token} — SSRF confirmed")
+            return ("rejected", "no-oob", "no callback reached our OAST listener — not exploitable (or filtered)")
+        if verdict == "yes":
+            return ("confirmed", "detector-confirmed", "actively confirmed at detection")
+        return ("review", "needs-oob", "OOB probe dispatched — check your interactsh/OAST listener for the token")
+
+    # access-control bypass: follow the flip and prove it reaches protected content
+    if cat == "access-bypass":
+        return _confirm_access_bypass(f)
+
+    # 1) other self-confirming active detectors
     if cat in VERIFY_SELF_CONFIRM:
         if verdict == "yes":
             return ("confirmed", "detector-confirmed", "actively confirmed at detection")
-        if cat == "ssrf":
-            return ("review", "needs-oob", "OOB probe dispatched — check your interactsh/OAST listener for the token")
         return ("review", "needs-manual", "real lead — confirm by hand before reporting")
 
     # 2) exposed / grabbed resources → re-fetch and prove the content
@@ -4946,6 +5066,9 @@ def run_verification(findings: list, domain: str) -> list:
     """Verify every finding in place: sets f['verified'] (confirmed-only) and
     f['verify'] = {status, method, note}."""
     total = len(findings)
+    if OOB.enabled and any(f.get("oob_token") for f in findings):
+        ui.progress("waiting for OOB callbacks to settle on the OAST listener…")
+        OOB.settle(12)
     for i, f in enumerate(findings, 1):
         ui.progress(f"verifying {i}/{total}: {(f.get('title') or f.get('category') or '')[:48]}")
         try:
@@ -5638,6 +5761,8 @@ def main():
                     help="Actively re-test every finding and tag it ✓VERIFIED / ○unverified (on by default under --redteam)")
     ap.add_argument("--verified-only",        action="store_true", dest="verified_only",
                     help="Report ONLY findings that verification confirmed (implies --verify). Untested = unused.")
+    ap.add_argument("--oob-confirm",          action="store_true", dest="oob_confirm",
+                    help="Run a managed interactsh listener so blind SSRF/RCE is auto-confirmed (needs interactsh-client; auto-on under --redteam if installed)")
     ap.add_argument("--redteam",              action="store_true",
                     help="Red-team bundle: --full + --manual + all bypass modules + TLS-downgrade + --verify")
     ap.add_argument("--full",                 action="store_true", help="Enable ALL optional modules")
@@ -5703,6 +5828,7 @@ def main():
         args.access_bypass = args.tls_downgrade = True
         args.all_hosts = True
         args.verify = True
+        args.oob_confirm = True   # auto-confirm blind SSRF/RCE if interactsh-client is present
 
     # --verified-only implies running verification
     if args.verified_only:
@@ -5759,6 +5885,22 @@ def main():
         print_tool_audit(tool_rows)
     if args.install_missing:
         install_missing_tools(tool_rows)
+
+    # 0b. OOB listener — own an interactsh session so blind SSRF/RCE self-confirms.
+    if args.oob_confirm:
+        ui.phase("OOB listener (interactsh)")
+        if OOB.start():
+            args.ssrf_callback = args.oob = OOB.domain
+            ui.note(f"[green]✓ OOB listener ready:[/green] [bold]{OOB.domain}[/bold] — "
+                    "blind SSRF/RCE callbacks will auto-confirm (no separate interactsh-client needed)"
+                    if HAS_RICH else f"✓ OOB listener ready: {OOB.domain} — blind SSRF/RCE will auto-confirm")
+        elif args.ssrf_callback:
+            ui.note("[yellow]⚠ interactsh-client not available — OOB auto-confirm off; "
+                    "using your --ssrf-callback (confirm hits on your own listener)[/yellow]"
+                    if HAS_RICH else "⚠ interactsh-client not available — using your --ssrf-callback")
+        else:
+            ui.note("[yellow]⚠ interactsh-client not available and no --ssrf-callback — blind SSRF can't be confirmed[/yellow]"
+                    if HAS_RICH else "⚠ interactsh-client not available and no --ssrf-callback")
 
     # 1. Subdomains
     if not args.no_subdomains:
@@ -6246,9 +6388,11 @@ def main():
         RAW.print(f"📄 SARIF   : {sp}")
 
     close_client()
+    OOB.stop()
 
 if __name__ == "__main__":
     try:
         main()
     finally:
         close_client()
+        OOB.stop()

@@ -1,5 +1,24 @@
 # Changelog
 
+## 5.7.0 — the scanner confirms the leads itself (SSRF OOB + 403-bypass) (2026)
+
+So the output is proven findings you can send, not "needs manual proof".
+
+- **Blind SSRF auto-confirmation.** New managed interactsh listener (`OOBListener`):
+  the scanner owns the OAST domain, injects tokenised callbacks
+  (`token.<oast-domain>` so DNS *and* HTTP interactions correlate), then polls the
+  interaction log at verification time. A callback for a finding's token →
+  **✓ CONFIRMED**; no callback to our own listener → **noise** (not exploitable).
+  Enabled by `--oob-confirm`, and automatically under `--redteam` when
+  `interactsh-client` is installed — you no longer run interactsh separately or
+  pass `--ssrf-callback`.
+- **403/ACL-bypass auto-confirmation.** A `403→3xx` "bypass candidate" is now
+  *followed*: if it lands back on 401/403/404 or a login page it is dropped as
+  **noise** (just Cloudflare/edge path normalisation — the usual false positive);
+  only a flip that actually reaches real 200 content is kept to review/confirm.
+- Result: on a Cloudflare-fronted target the `..git/`, `.env.bak%2f`, … 403→307
+  noise now disappears instead of filling the report.
+
 ## 5.6.1 — verification is now 3-tier (don't drop real leads) (2026)
 
 Fixed `--verified-only` nuking everything on a live target: an OOB SSRF and

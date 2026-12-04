@@ -67,13 +67,23 @@ three tiers; `--verified-only` keeps the reportable ones and drops the noise:
 | **✗ noise** | info / hardening / speculative (missing headers, private buckets, tech-name-only CVE matches) | no |
 
 ```bash
-python3 bounty_recon.py -t target.com --redteam --active --verified-only \
-    --ssrf-callback https://YOUR.oast.live --out-dir ./reports
+# --redteam owns its own interactsh listener — no separate interactsh-client,
+# no --ssrf-callback needed. It auto-confirms blind SSRF and drops 403-bypass FPs.
+python3 bounty_recon.py -t target.com --redteam --active --verified-only --out-dir ./reports
 ```
-Exposed/grabbed resources (`.git`, `.env`, actuator, leaked secrets) are
-**re-fetched and content-proved** — a login redirect, 401/403, soft-404 or
-placeholder value drops them to noise. The verdict lands in the terminal *and*
-the JSON/MD/HTML reports. `--redteam` enables `--verify` for you.
+How confirmation actually works:
+- **Exposed/grabbed resources** (`.git`, `.env`, actuator, leaked secrets) are
+  **re-fetched and content-proved** — a login redirect, 401/403, soft-404 or
+  placeholder value drops them to noise.
+- **Blind SSRF** (`--oob-confirm`, auto under `--redteam`) — the scanner runs a
+  managed `interactsh` listener, fires tokenised callbacks, then checks its own
+  log: a hit → **✓ CONFIRMED**, no hit → noise.
+- **403/ACL bypass** — the `403→3xx` candidate is *followed*; if it lands on
+  another 403/404/login it's dropped as noise (edge path-normalisation FP), only
+  a real 200 with content is kept.
+
+The verdict lands in the terminal *and* the JSON/MD/HTML reports. `--redteam`
+enables `--verify` for you.
 
 ### Clean, findings-only output (v5.4)
 
