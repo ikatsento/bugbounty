@@ -1,5 +1,24 @@
 # Changelog
 
+## 5.5.0 — LDAP + XPath injection, faster subdomain enum (2026)
+
+Closed the two injection-class gaps surfaced by cross-checking the scanner
+against xalgord's *Massive Web-App Pentest Notes* methodology, and fixed a
+real-world subdomain-enum stall.
+
+Added / changed
+- **LDAP injection (`deep_ldap_param`)** — error-based: an unescaped LDAP filter
+  metacharacter raises a JNDI/LDAP error that a benign value does not. Low-FP,
+  self-confirming. Runs under `--deep`.
+- **XPath / XML injection (`deep_xpath_param`)** — error-based with the same
+  balance-to-confirm logic as the SQLi error path. Runs under `--deep`.
+- **Subdomain enumeration is now concurrent** — all passive sources run in
+  parallel threads (each isolated with its own timeout + a global safety net),
+  so a slow/hanging crt.sh can no longer stall the whole phase. `subfinder` and
+  `amass` (passive) are now actually used when present on PATH.
+- **`Checklist/learning_methodology.md`** — a credited 13-phase methodology +
+  injection/OWASP coverage matrix distilled from the xalgord notes.
+
 ## 5.4.0 — clean findings-only terminal UI (dalfox/xssrush style) (2026)
 
 Made the tool *look* like a tool you'd share. The terminal no longer dumps a
