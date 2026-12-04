@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.7.1 — working manual playbook + useful empty-result screen (2026)
+
+- **Manual playbook commands now actually run when pasted.** Section 0 gained a
+  one-time setup block (`export PATH=$PATH:$HOME/go/bin` so go tools resolve, and
+  an auto-download of the SecLists `common.txt` wordlist that `ffuf`/`feroxbuster`
+  need). Fixed the `amass` one-liner (`amass enum … -o` is invalid on v5 — now
+  `amass enum -passive -d … | tee`).
+- **"NO FINDINGS" is no longer a dead end.** When a `--verified-only` run confirms
+  nothing, it explains why (nothing passed active verification — no FPs for the
+  team), points to `--verify` to see the dropped candidates, and **lists the
+  discovered `/api/*` endpoints as the manual attack surface** (IDOR/BOLA/broken
+  auth — the real bugs that need valid creds), pointing at the `_MANUAL.md` playbook.
+
 ## 5.7.0 — the scanner confirms the leads itself (SSRF OOB + 403-bypass) (2026)
 
 So the output is proven findings you can send, not "needs manual proof".

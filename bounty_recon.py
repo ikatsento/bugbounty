@@ -461,7 +461,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.7.0"
+VERSION  = "5.7.1"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -5343,7 +5343,7 @@ EXTERNAL_TOOLS = [
     ("subfinder",    "recon",     "go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest",
      "subfinder -d {domain} -all -recursive -silent | tee subs.txt"),
     ("amass",        "recon",     "go install github.com/owasp-amass/amass/v4/...@master",
-     "amass enum -passive -d {domain} -o amass.txt"),
+     "amass enum -passive -d {domain} | tee amass.txt   # (v5 dropped -o; stdout+tee instead)"),
     ("dnsx",         "recon",     "go install github.com/projectdiscovery/dnsx/cmd/dnsx@latest",
      "cat subs.txt | dnsx -silent -a -resp -o resolved.txt"),
     ("naabu",        "recon",     "go install github.com/projectdiscovery/naabu/v2/cmd/naabu@latest",
@@ -5572,6 +5572,13 @@ Base URL: `{base_url}`  |  Live hosts: {len(result.live_hosts or [])}  |  Mined 
 
 ## 0. Recon → content → triage pipeline (installed: {', '.join(present) or 'none — see --tools'})
 ```bash
+# ── setup (run once per shell) ──────────────────────────────────────────────
+export PATH="$PATH:$HOME/go/bin"                 # so go-installed tools are found
+WL=~/wordlists/common.txt                        # content-discovery wordlist
+[ -f "$WL" ] || {{ mkdir -p ~/wordlists && curl -sSL \\
+  https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/common.txt \\
+  -o "$WL"; }}
+# ────────────────────────────────────────────────────────────────────────────
 {pipe}
 ```
 
@@ -6314,10 +6321,28 @@ def main():
         for f in sorted(all_findings, key=lambda x: SEV_ORDER.get(x.get("severity","Info"),4)):
             print_finding(f)
     else:
-        if HAS_RICH: RAW.rule("[bold green]NO FINDINGS")
-        else: RAW.print(f"\n{'='*60} NO FINDINGS")
-        RAW.print("  [dim]Nothing reportable surfaced. Try --full / --deep, or --verbose to watch every phase.[/dim]"
-                  if HAS_RICH else "  Nothing reportable surfaced. Try --full / --deep, or --verbose.")
+        if HAS_RICH: RAW.rule("[bold green]NO CONFIRMED FINDINGS")
+        else: RAW.print(f"\n{'='*60} NO CONFIRMED FINDINGS")
+        if args.verified_only:
+            RAW.print("  [dim]Nothing passed active verification on this run — no false positives to waste the team's time.[/dim]"
+                      if HAS_RICH else "  Nothing passed active verification (no false positives).")
+            RAW.print("  [dim]Re-run with [bold]--verify[/bold] (no --verified-only) to see every candidate + why each was dropped.[/dim]"
+                      if HAS_RICH else "  Re-run with --verify (no --verified-only) to see candidates + why dropped.")
+        else:
+            RAW.print("  [dim]Nothing reportable surfaced. Try --full / --deep, or --verbose to watch every phase.[/dim]"
+                      if HAS_RICH else "  Nothing reportable surfaced. Try --full / --deep, or --verbose.")
+        # Surface the discovered attack surface so the run isn't a dead end — the
+        # API endpoints are where the real (authenticated) IDOR/BOLA/auth bugs live.
+        api_eps = [e for e in (result.endpoints or []) if "/api/" in e or e.rstrip("/").endswith("/api")]
+        api_eps = list(dict.fromkeys(api_eps))[:20]
+        if api_eps:
+            RAW.print("\n  [bold]Manual attack surface — test these by hand (need valid creds):[/bold]"
+                      if HAS_RICH else "\n  Manual attack surface (need creds):")
+            for e in api_eps:
+                RAW.print(f"    [cyan]{e}[/cyan]" if HAS_RICH else f"    {e}")
+            RAW.print("  [dim]→ IDOR/BOLA: swap IDs between two accounts · auth: hit each unauthenticated · "
+                      "mass-assignment on POST/PUT bodies. See the _MANUAL.md playbook.[/dim]"
+                      if HAS_RICH else "  → IDOR/BOLA, broken auth, mass-assignment. See the _MANUAL.md playbook.")
 
     # ASCII chart
     print_ascii_chart(all_findings)
