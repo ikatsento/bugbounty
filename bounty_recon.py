@@ -253,7 +253,7 @@ Requirements:
   nuclei (optional):  go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
 """
 
-import sys, ssl, json, socket, asyncio, datetime, subprocess, argparse, re, os, warnings, base64, shutil
+import sys, ssl, json, socket, asyncio, datetime, subprocess, argparse, re, os, warnings, base64, shutil, tempfile
 from urllib.parse import urljoin, urlparse, urlencode, parse_qs, urlunparse, quote, unquote
 from pathlib import Path
 from dataclasses import dataclass, field, asdict
@@ -461,7 +461,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.5.0"
+VERSION  = "5.6.0"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -4825,6 +4825,122 @@ apply();
 </body></html>"""
     out_path.write_text(doc, encoding="utf-8")
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  VERIFICATION — actively re-test each finding and decide if it is genuinely
+#  present / legit, so you report only confirmed findings. "Untested = unused."
+# ══════════════════════════════════════════════════════════════════════════════
+# Categories whose detector already ACTIVELY confirmed the bug at find time:
+# trust that confirmation (the exploitation verdict carries it).
+VERIFY_SELF_CONFIRM = {"sqli", "rce", "lfi", "nosqli", "xpath-injection", "ldap-injection",
+                       "crlf", "open-redirect", "ssrf", "dns-takeover", "xxe", "ssti", "cache-poison"}
+# Categories that describe something EXPOSED or GRABBED — re-fetch and prove the
+# sensitive content is really served (not a login redirect, soft-404, or placeholder).
+VERIFY_FETCH_CATS = {"exposure", "exposed-credential", "actuator", "js-secrets", "github", "cve-fingerprint"}
+_LOGIN_REDIRECT_RE = re.compile(r"/(login|signin|sign-in|sso|oauth|auth|account/login|session/new|adfs|idp)", re.I)
+_SECRET_PLACEHOLDER_RE = re.compile(r"(example|xxxx+|your[_-]?key|changeme|placeholder|dummy|sample|test[_-]?key|redacted|<[^>]+>|\*{4,}|\.{6,})", re.I)
+
+
+def _refetch_classify(url: str):
+    """Re-GET a URL and classify reachability. Returns (status, body_text, reachable, reason)."""
+    try:
+        st, h, b = http_get(url, follow=False, timeout=10)
+    except Exception as e:
+        return (0, "", False, f"re-fetch failed ({e.__class__.__name__})")
+    loc = norm_headers(h).get("location", "")
+    body = (b or b"").decode("utf-8", "replace")
+    if st in (301, 302, 303, 307, 308) and _LOGIN_REDIRECT_RE.search(loc):
+        return (st, body, False, f"redirects to auth ({st}→{loc[:50]}) — not public")
+    if st in (401, 403):
+        return (st, body, False, f"access-controlled now ({st}) — not open")
+    if st == 404:
+        return (st, body, False, "now 404 — transient / removed")
+    if st == 0:
+        return (st, body, False, "no response")
+    if st >= 500:
+        return (st, body, False, f"server error {st} — inconclusive")
+    return (st, body, (200 <= st < 300), "reachable" if 200 <= st < 300 else f"status {st}")
+
+
+def verify_finding(f: dict, domain: str):
+    """Return (verified: bool, method: str, note: str) for one finding."""
+    cat = (f.get("category") or "").lower()
+    exp = f.get("exploit") or {}
+    verdict = exp.get("verdict")
+    url = f.get("url") or f.get("host") or ""
+
+    # 1) self-confirming active detectors → trust the exploitation verdict
+    if cat in VERIFY_SELF_CONFIRM:
+        if verdict == "yes":
+            return (True, "detector-confirmed", "actively confirmed when detected")
+        if verdict == "manual":
+            return (False, "needs-manual", "lead only — manual proof needed before reporting")
+        return (False, "rejected", "detector did not confirm it")
+
+    # 2) exposed / grabbed resources → re-fetch and prove the content
+    if cat in VERIFY_FETCH_CATS and isinstance(url, str) and url.startswith("http"):
+        st, body, reachable, reason = _refetch_classify(url)
+        if not reachable:
+            return (False, "unreachable", reason)
+        path = urlparse(url).path.lower()
+        if ".git" in path:
+            if body.startswith("ref:") or re.search(r"ref:\s*refs/", body):
+                return (True, "content", "live .git exposed (HEAD is a real git ref)")
+            try:
+                base = url.split("/.git", 1)[0]
+                _, _, hb = http_get(base + "/.git/HEAD", timeout=8)
+                if hb.decode("utf-8", "replace").startswith("ref:"):
+                    return (True, "content", ".git/HEAD is a real git ref")
+            except Exception:
+                pass
+            return (False, "soft-200", "200 but not a real git repo (looks like HTML)")
+        # does the served body still contain a real, non-placeholder secret?
+        try:
+            secrets = scan_body_secrets(url, body.encode("utf-8", "replace"))
+        except Exception:
+            secrets = []
+        secrets = [s for s in secrets if not _SECRET_PLACEHOLDER_RE.search(s.get("evidence", ""))]
+        if secrets:
+            return (True, "content", f"{len(secrets)} live secret pattern(s) in the served body")
+        if "actuator" in path or cat == "actuator":
+            if re.search(r'"(password|secret|key|token|propertySources|activeProfiles|credentials)"', body, re.I):
+                return (True, "content", "actuator endpoint serves config / secret keys")
+            return (False, "soft-200", "actuator path reachable but body has no config/secret keys")
+        if ".env" in path:
+            if re.search(r"^[A-Z0-9_]{3,}\s*=\s*\S", body, re.M) and not _SECRET_PLACEHOLDER_RE.search(body):
+                return (True, "content", "served .env has real KEY=VALUE entries")
+            return (False, "soft-200", ".env path reachable but body is not a real env file")
+        if cat in ("exposed-credential", "js-secrets"):
+            return (False, "no-live-secret", "reachable but no live secret re-matched (masked/placeholder?)")
+        if verdict == "yes":
+            return (True, "reachable", "sensitive resource is live and publicly reachable")
+        return (False, "needs-manual", "reachable but impact needs manual confirmation")
+
+    # 3) everything else → not actively verifiable here; defer to the verdict
+    if verdict == "yes":
+        return (True, "verdict", "exploitation verdict = confirmed")
+    if verdict == "manual":
+        return (False, "needs-manual", "needs manual confirmation before reporting")
+    return (False, "not-verified", "no active verification available for this class")
+
+
+def run_verification(findings: list, domain: str) -> list:
+    """Verify every finding in place: sets f['verified'] and f['verify']."""
+    total = len(findings)
+    for i, f in enumerate(findings, 1):
+        ui.progress(f"verifying {i}/{total}: {(f.get('title') or f.get('category') or '')[:48]}")
+        try:
+            ok, method, note = verify_finding(f, domain)
+        except Exception as e:
+            ok, method, note = (False, "error", f"verify error ({e.__class__.__name__})")
+        f["verified"] = bool(ok)
+        f["verify"] = {"ok": bool(ok), "method": method, "note": note}
+    v = sum(1 for f in findings if f.get("verified"))
+    ui._clear_status()
+    RAW.print(f"  [bold]Verified {v}/{total}[/bold] finding(s) as genuinely present / reportable."
+              if HAS_RICH else f"  Verified {v}/{total} finding(s).")
+    return findings
+
+
 def print_finding(f: dict):
     sev = f.get("severity","Info"); em = SEV_EMOJI.get(sev,"⚪")
     t   = f.get("title") or f.get("detail") or f.get("header","")
@@ -4842,9 +4958,19 @@ def print_finding(f: dict):
         fw_line = " · ".join(parts)
     col = {"Critical":"red","High":"yellow","Medium":"bright_yellow",
            "Low":"cyan","Info":"dim"}.get(sev,"white")
+    vr = f.get("verify")
+    vr_line = ""
+    if vr is not None:
+        if vr.get("ok"):
+            vr_line = (f"[bold green]✓ VERIFIED[/bold green] [dim]({vr.get('method')})[/dim] — {vr.get('note')}"
+                       if HAS_RICH else f"✓ VERIFIED ({vr.get('method')}) — {vr.get('note')}")
+        else:
+            vr_line = (f"[yellow]○ unverified[/yellow] [dim]({vr.get('method')})[/dim] — {vr.get('note')}"
+                       if HAS_RICH else f"○ unverified ({vr.get('method')}) — {vr.get('note')}")
     if HAS_RICH:
         RAW.print(f"  {em} [bold {col}]{sev}[/bold {col}] {t}")
         if url: RAW.print(f"     [cyan]{url}[/cyan]")
+        if vr_line: RAW.print(f"     {vr_line}")
         if ev:  RAW.print(f"     [green]{ev}[/green]")
         if vlabel: RAW.print(f"     [magenta]{vlabel}[/magenta] — {exp.get('impact','')}")
         if fw_line: RAW.print(f"     [dim]🗺  {fw_line}[/dim]")
@@ -4853,6 +4979,7 @@ def print_finding(f: dict):
     else:
         RAW.print(f"  {em} [{sev}] {t}")
         if url: RAW.print(f"     {url}")
+        if vr_line: RAW.print(f"     {vr_line}")
         if ev:  RAW.print(f"     {ev}")
         if vlabel: RAW.print(f"     {vlabel} — {exp.get('impact','')}")
         if fw_line: RAW.print(f"     🗺  {fw_line}")
@@ -5138,6 +5265,104 @@ def print_tool_audit(rows: list):
         for r in missing: RAW.print(f"  ✗ {r['tool']} — install: {r['install']}")
 
 
+def _go_bin_dir() -> str:
+    """Resolve Go's bin dir ($GOPATH/bin, else ~/go/bin)."""
+    try:
+        r = subprocess.run(["go", "env", "GOPATH"], capture_output=True, text=True, timeout=10)
+        gp = (r.stdout or "").strip()
+        if gp:
+            return os.path.join(gp.split(os.pathsep)[0], "bin")
+    except Exception:
+        pass
+    return os.path.expanduser("~/go/bin")
+
+
+def ensure_go_bin_on_path() -> str:
+    """Prepend Go's bin dir to this process's PATH so freshly `go install`-ed
+    tools (and ones the user already has in ~/go/bin but never added to PATH) are
+    found immediately — fixes the usual 'tool shows missing but is installed'."""
+    d = _go_bin_dir()
+    cur = os.environ.get("PATH", "")
+    if os.path.isdir(d) and d not in cur.split(os.pathsep):
+        os.environ["PATH"] = cur + os.pathsep + d
+    return d
+
+
+def _install_gf_patterns():
+    """gf is useless without its pattern files — fetch the standard + bug-bounty sets."""
+    try:
+        gfdir = os.path.expanduser("~/.gf")
+        os.makedirs(gfdir, exist_ok=True)
+        tmp = tempfile.mkdtemp(prefix="gfpat_")
+        for repo, sub in (("https://github.com/tomnomnom/gf", "examples"),
+                          ("https://github.com/1ndianl33t/Gf-Patterns", "")):
+            dst = os.path.join(tmp, re.sub(r"\W+", "_", repo))
+            subprocess.run(["git", "clone", "--depth", "1", repo, dst],
+                           capture_output=True, timeout=90)
+            srcdir = os.path.join(dst, sub) if sub else dst
+            for fn in os.listdir(srcdir) if os.path.isdir(srcdir) else []:
+                if fn.endswith(".json"):
+                    shutil.copy(os.path.join(srcdir, fn), gfdir)
+        shutil.rmtree(tmp, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def install_missing_tools(rows: list, per_tool_timeout: int = 600) -> list:
+    """Auto-install the external CLIs that are missing, using each tool's recorded
+    install command. Trusted commands (from EXTERNAL_TOOLS, not user input).
+    Updates `rows` in place with the new install state."""
+    ensure_go_bin_on_path()
+    missing = [r for r in rows if not r["installed"]]
+    ui._clear_status()
+    if not missing:
+        RAW.print("[green]✓ All external tools already installed.[/green]" if HAS_RICH
+                  else "✓ All external tools already installed.")
+        return rows
+    RAW.print(f"\n[bold]⬇ Auto-installing {len(missing)} missing tool(s)…[/bold]" if HAS_RICH
+              else f"\n⬇ Auto-installing {len(missing)} missing tool(s)…")
+    for r in missing:
+        name = r["tool"]
+        cmd = r["install"].split("(")[0].strip()        # drop parenthetical notes
+        mgr = cmd.split()[0] if cmd else ""
+        # map pipx→pip --user when pipx is absent
+        if mgr == "pipx" and shutil.which("pipx") is None:
+            cmd = cmd.replace("pipx install", f"{sys.executable} -m pip install --user")
+            mgr = sys.executable
+        need = mgr if os.sep not in mgr else os.path.basename(mgr)
+        if shutil.which(need) is None and not os.path.exists(mgr):
+            RAW.print(f"  [yellow]✗ {name}[/yellow] — '{need}' not available; install it first "
+                      f"([dim]{r['install']}[/dim])" if HAS_RICH
+                      else f"  ✗ {name} — '{need}' not available; install it first: {r['install']}")
+            continue
+        ui.progress(f"installing {name} …")
+        RAW.print(f"  [dim]… {name}: {cmd}[/dim]" if HAS_RICH else f"  … {name}: {cmd}")
+        try:
+            p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                               timeout=per_tool_timeout)
+            ok = (p.returncode == 0)
+            err = (p.stderr or p.stdout or "").strip().splitlines()[-1:] if not ok else []
+        except subprocess.TimeoutExpired:
+            ok, err = False, ["timed out"]
+        except Exception as e:
+            ok, err = False, [e.__class__.__name__]
+        if ok and name == "gf":
+            _install_gf_patterns()
+        ensure_go_bin_on_path()
+        now = bool(shutil.which(name))
+        r["installed"], r["path"] = now, (shutil.which(name) or "")
+        if now:
+            RAW.print(f"  [green]✓ {name} installed[/green]" if HAS_RICH else f"  ✓ {name} installed")
+        else:
+            tail = (" — " + err[0]) if err else ""
+            RAW.print(f"  [yellow]✗ {name} failed{tail}[/yellow] — run manually: [dim]{r['install']}[/dim]"
+                      if HAS_RICH else f"  ✗ {name} failed{tail} — run manually: {r['install']}")
+    ok_n = sum(1 for r in rows if r["installed"])
+    RAW.print(f"[bold]Tools now installed: {ok_n}/{len(rows)}[/bold]\n" if HAS_RICH
+              else f"Tools now installed: {ok_n}/{len(rows)}\n")
+    return rows
+
+
 # Red-team chaining matrix: a lone finding that is "nothing" becomes reportable
 # only when chained. Keep standalone noise OUT of reports; build the chain first.
 REDTEAM_CHAINS = [
@@ -5380,8 +5605,14 @@ def main():
                     help="Write a per-target MANUAL testing playbook (one-liners, bypass matrix, chaining)")
     ap.add_argument("--tools",                action="store_true",
                     help="Audit installed offensive CLIs + print target-wired one-liners")
+    ap.add_argument("--install-missing",      action="store_true", dest="install_missing",
+                    help="Auto-install any missing external tools (go/pipx/brew/npm) before scanning")
+    ap.add_argument("--verify",               action="store_true",
+                    help="Actively re-test every finding and tag it ✓VERIFIED / ○unverified (on by default under --redteam)")
+    ap.add_argument("--verified-only",        action="store_true", dest="verified_only",
+                    help="Report ONLY findings that verification confirmed (implies --verify). Untested = unused.")
     ap.add_argument("--redteam",              action="store_true",
-                    help="Red-team bundle: --full + --manual + all bypass modules + TLS-downgrade")
+                    help="Red-team bundle: --full + --manual + all bypass modules + TLS-downgrade + --verify")
     ap.add_argument("--full",                 action="store_true", help="Enable ALL optional modules")
     # ── v4.0: profiles, concurrency, safety gate, output ──────────────────────
     ap.add_argument("--profile",              choices=["passive","safe","aggressive"], default=None,
@@ -5444,6 +5675,11 @@ def main():
         args.manual = args.tools = args.deep = args.content = True
         args.access_bypass = args.tls_downgrade = True
         args.all_hosts = True
+        args.verify = True
+
+    # --verified-only implies running verification
+    if args.verified_only:
+        args.verify = True
 
     # --full enables every module
     if args.full:
@@ -5467,6 +5703,8 @@ def main():
                    timeout=args.timeout, active=args.active, verbose=args.verbose)
     # Quiet, findings-only output by default (like dalfox); --verbose = full log.
     ui.configure(quiet=not args.verbose)
+    # Make Go-installed tools (often in ~/go/bin, not on PATH) usable immediately.
+    ensure_go_bin_on_path()
 
     domain   = args.target.replace("https://","").replace("http://","").split("/")[0]
     base_url = args.url or f"https://{domain}"
@@ -5492,6 +5730,8 @@ def main():
     tool_rows = check_external_tools(domain, org=(args.github_repo or "").split("/")[0])
     if args.tools:
         print_tool_audit(tool_rows)
+    if args.install_missing:
+        install_missing_tools(tool_rows)
 
     # 1. Subdomains
     if not args.no_subdomains:
@@ -5869,6 +6109,22 @@ def main():
     # Attach exploitation plans + write PoC files (the whole point: make it reportable)
     if not args.no_exploit:
         attach_exploitation(result, domain, out_dir)
+
+    # Verification: actively re-test each finding; optionally drop the unverified.
+    if args.verify:
+        ui.phase("Verification — re-testing findings")
+        run_verification(all_findings, domain)
+        if args.verified_only:
+            kept = [f for f in all_findings if f.get("verified")]
+            dropped = len(all_findings) - len(kept)
+            ui._clear_status()
+            RAW.print(f"  [dim]--verified-only: kept {len(kept)}, hid {dropped} unverified "
+                      f"(use --verify without --verified-only to see them)[/dim]"
+                      if HAS_RICH else
+                      f"  --verified-only: kept {len(kept)}, hid {dropped} unverified")
+            all_findings = kept
+            result.findings = all_findings
+
     result.summary  = {
         "total":    len(all_findings),
         "critical": sum(1 for f in all_findings if f.get("severity")=="Critical"),

@@ -1,5 +1,31 @@
 # Changelog
 
+## 5.6.0 — auto-install tools + active finding verification (2026)
+
+Two capabilities: the tool can set itself up, and it can prove a finding is real
+before you ever see it. *Untested = unused.*
+
+Added / changed
+- **`--install-missing`** — auto-installs any external CLI the audit reports
+  missing, using each tool's recorded `go install` / `pipx` / `brew` / `npm`
+  command (falls back `pipx`→`pip --user`; fetches `gf` pattern files). Skips a
+  tool whose package manager isn't present and tells you.
+- **PATH auto-fix (always on)** — Go's bin dir (`$GOPATH/bin` or `~/go/bin`) is
+  prepended to the process PATH at startup, so tools installed there are found
+  immediately. Fixes the recurring "tool shows missing but is installed".
+- **`--verify`** — after detection, every finding is actively re-tested and
+  tagged **✓ VERIFIED** / **○ unverified** with the method + reason:
+  - exposed/grabbed resources (`.git`, `.env`, actuator, secrets, CVE pages) are
+    **re-fetched and content-proved** — a login redirect, 401/403, soft-404 or
+    placeholder value marks it unverified, not reportable;
+  - self-confirming injection detectors (SQLi/LFI/SSRF/LDAP/XPath/CRLF/…) carry
+    their detection-time confirmation through;
+  - everything else defers to the exploitation verdict.
+- **`--verified-only`** — report ONLY what verification confirmed (implies
+  `--verify`); hidden count is shown. The verdict is also written to the JSON/MD/
+  HTML reports.
+- `--redteam` now turns on `--verify` automatically.
+
 ## 5.5.0 — LDAP + XPath injection, faster subdomain enum (2026)
 
 Closed the two injection-class gaps surfaced by cross-checking the scanner

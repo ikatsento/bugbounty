@@ -47,6 +47,28 @@ python3 bounty_recon.py -t target.com --profile safe --ai-triage --ai-plan
 Everything is now **one file** — `bounty_recon.py`. The old `claude_hunter.py`
 and `artemis_triage.py` have been merged into it (`--ai-triage` / `--ai-plan`).
 
+### Auto-install tools + verify findings (v5.6)
+
+**Set itself up** — install any missing external CLI, then scan:
+```bash
+python3 bounty_recon.py -t target.com --tools --install-missing --redteam
+```
+It uses each tool's own `go install` / `pipx` / `brew` / `npm` command, fetches
+`gf` patterns, and (always) adds `~/go/bin` to PATH so Go tools are found even if
+you never exported it.
+
+**Only report what's real** — `--verify` re-tests every finding and tags it
+`✓ VERIFIED` / `○ unverified`; `--verified-only` hides the unverified ones:
+```bash
+python3 bounty_recon.py -t target.com --redteam --active --verified-only \
+    --ssrf-callback https://YOUR.oast.live --out-dir ./reports
+```
+Exposed/grabbed resources (`.git`, `.env`, actuator, leaked secrets) are
+**re-fetched and content-proved** — a login redirect, 401/403, soft-404 or
+placeholder value is marked unverified and kept out of your report. Injection
+findings carry their detection-time confirmation. The verdict lands in the
+terminal *and* the JSON/MD/HTML reports. `--redteam` enables `--verify` for you.
+
 ### Clean, findings-only output (v5.4)
 
 By default the terminal stays quiet and reads like `dalfox` / `xssrush`: a banner,
