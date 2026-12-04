@@ -2512,15 +2512,79 @@ def enum_subdomains_securitytrails(domain: str, api_key: str) -> set:
     except Exception: pass
     return subs
 
+def enum_subdomains_subfinder(domain: str) -> set:
+    """Use subfinder if it's on PATH — far more thorough than the passive web
+    sources. Silent-fails if the binary is missing or errors out."""
+    subs = set()
+    exe = shutil.which("subfinder")
+    if not exe:
+        return subs
+    try:
+        r = subprocess.run([exe, "-d", domain, "-all", "-silent"],
+                           capture_output=True, text=True, timeout=120)
+        for line in r.stdout.splitlines():
+            h = line.strip().lower()
+            if h.endswith("." + domain) or h == domain:
+                subs.add(h)
+    except Exception:
+        pass
+    return subs
+
+def enum_subdomains_amass(domain: str) -> set:
+    """Passive amass if present (quick, no brute force)."""
+    subs = set()
+    exe = shutil.which("amass")
+    if not exe:
+        return subs
+    try:
+        r = subprocess.run([exe, "enum", "-passive", "-d", domain, "-silent"],
+                           capture_output=True, text=True, timeout=180)
+        for line in r.stdout.splitlines():
+            h = line.strip().lower()
+            if h.endswith("." + domain) or h == domain:
+                subs.add(h)
+    except Exception:
+        pass
+    return subs
+
 def enum_subdomains(domain: str, api_key: str = "") -> list:
-    console.print("  → crt.sh + HackerTarget + AlienVault + Anubis + RapidDNS")
-    subs = enum_subdomains_crtsh(domain) | enum_subdomains_hackertarget(domain) | \
-           enum_subdomains_alienvault(domain) | enum_subdomains_anubis(domain) | \
-           enum_subdomains_rapiddns(domain)
+    # Run every source CONCURRENTLY, each isolated with its own timeout, so one
+    # slow/hanging source (crt.sh is the usual culprit) can't stall the rest.
+    sources = {
+        "crt.sh":       lambda: enum_subdomains_crtsh(domain),
+        "HackerTarget": lambda: enum_subdomains_hackertarget(domain),
+        "AlienVault":   lambda: enum_subdomains_alienvault(domain),
+        "Anubis":       lambda: enum_subdomains_anubis(domain),
+        "RapidDNS":     lambda: enum_subdomains_rapiddns(domain),
+    }
+    if shutil.which("subfinder"):
+        sources["subfinder"] = lambda: enum_subdomains_subfinder(domain)
+    if shutil.which("amass"):
+        sources["amass"] = lambda: enum_subdomains_amass(domain)
     if api_key:
-        subs |= enum_subdomains_securitytrails(domain, api_key)
-    if domain not in subs: subs.add(domain)
-    console.print(f"  Found {len(subs)} subdomain(s)")
+        sources["SecurityTrails"] = lambda: enum_subdomains_securitytrails(domain, api_key)
+
+    console.print("  → " + " + ".join(sources.keys()))
+    subs = set()
+    done = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(sources)) as ex:
+        futs = {ex.submit(fn): name for name, fn in sources.items()}
+        try:
+            for fut in concurrent.futures.as_completed(futs, timeout=200):
+                name = futs[fut]
+                try:
+                    got = fut.result() or set()
+                    subs |= got
+                    done.append(f"{name}:{len(got)}")
+                    console.print(f"  ✓ {name} ({len(got)}) — running total {len(subs)}")
+                except Exception:
+                    done.append(f"{name}:x")
+        except concurrent.futures.TimeoutError:
+            # Global safety net: return whatever the finished sources gave us.
+            console.print("  ! some subdomain sources timed out — using partial results")
+    if domain not in subs:
+        subs.add(domain)
+    console.print(f"  Found {len(subs)} subdomain(s) [{', '.join(done)}]")
     return sorted(subs)
 
 def _resolve_one(host: str) -> dict:
