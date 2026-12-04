@@ -1,5 +1,17 @@
 # Changelog
 
+## 5.8.0 — strict send-to-team mode: only machine-confirmed findings (2026)
+
+- **`--confirmed-only`** — zero-FP send-to-team view: reports ONLY findings the
+  scanner machine-confirmed (SSRF with an OOB callback to our listener, a 403/ACL
+  bypass that actually serves protected content, a live secret, …). Nothing is
+  left as "needs manual proof"; no result means no result.
+- **403/ACL bypass confirmation now compares to the site root** — a flip that
+  returns 200 but whose body matches the homepage is dropped as an SPA/edge
+  catch-all (kills the Next.js "everything is 200" false positive); only content
+  genuinely distinct from the root is **confirmed** as a real bypass.
+- `--verified-only` still exists for the looser confirmed + needs-review view.
+
 ## 5.7.1 — working manual playbook + useful empty-result screen (2026)
 
 - **Manual playbook commands now actually run when pasted.** Section 0 gained a

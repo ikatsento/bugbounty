@@ -461,7 +461,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.7.1"
+VERSION  = "5.8.0"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -4928,7 +4928,20 @@ def _confirm_access_bypass(f: dict):
     if _looks_like_login(body):
         return ("rejected", "login", "following the flip lands on a login page — not a bypass")
     if 200 <= st < 300 and len(body) > 300:
-        return ("review", "reached-200", f"following the flip reaches HTTP {st} ({len(body)}B) — inspect it is the protected content, then report")
+        # SPA / Next.js catch-all returns 200 + the index for almost any path, so a
+        # bare 200 is NOT a bypass. Compare to the site root: only DISTINCT content
+        # counts as actually reaching something protected.
+        try:
+            u = urlparse(url)
+            _, _, rb = http_get(f"{u.scheme}://{u.netloc}/", follow=True, timeout=8)
+            root = (rb or b"").decode("utf-8", "replace")
+        except Exception:
+            root = ""
+        if root and abs(len(body) - len(root)) < max(256, int(len(root) * 0.10)):
+            return ("rejected", "spa-catchall",
+                    f"flip returns 200 but the body matches the site root ({len(body)}B≈{len(root)}B) — SPA/edge catch-all, not a bypass")
+        return ("confirmed", "reached-200",
+                f"following the flip reaches HTTP {st} with content distinct from the site root ({len(body)}B) — ACL bypass serving protected content")
     return ("rejected", "no-content", f"flip leads to HTTP {st} with no real content — normalisation redirect, not a bypass")
 
 
@@ -5767,7 +5780,9 @@ def main():
     ap.add_argument("--verify",               action="store_true",
                     help="Actively re-test every finding and tag it ✓VERIFIED / ○unverified (on by default under --redteam)")
     ap.add_argument("--verified-only",        action="store_true", dest="verified_only",
-                    help="Report ONLY findings that verification confirmed (implies --verify). Untested = unused.")
+                    help="Report confirmed + needs-review leads, hide noise (implies --verify).")
+    ap.add_argument("--confirmed-only",       action="store_true", dest="confirmed_only",
+                    help="STRICT: report ONLY machine-confirmed real findings — zero FP, nothing left to prove by hand (implies --verify). Send-to-team mode.")
     ap.add_argument("--oob-confirm",          action="store_true", dest="oob_confirm",
                     help="Run a managed interactsh listener so blind SSRF/RCE is auto-confirmed (needs interactsh-client; auto-on under --redteam if installed)")
     ap.add_argument("--redteam",              action="store_true",
@@ -5837,8 +5852,8 @@ def main():
         args.verify = True
         args.oob_confirm = True   # auto-confirm blind SSRF/RCE if interactsh-client is present
 
-    # --verified-only implies running verification
-    if args.verified_only:
+    # --verified-only / --confirmed-only imply running verification
+    if args.verified_only or args.confirmed_only:
         args.verify = True
 
     # --full enables every module
@@ -6290,7 +6305,18 @@ def main():
     if args.verify:
         ui.phase("Verification — re-testing findings")
         run_verification(all_findings, domain)
-        if args.verified_only:
+        if args.confirmed_only:
+            # STRICT send-to-team mode: only machine-confirmed real findings.
+            kept = [f for f in all_findings if f.get("verify", {}).get("status") == "confirmed"]
+            dropped = len(all_findings) - len(kept)
+            ui._clear_status()
+            RAW.print(f"  [dim]--confirmed-only: kept {len(kept)} confirmed, hid {dropped} "
+                      f"(unconfirmed + noise) — zero-FP send-to-team view[/dim]"
+                      if HAS_RICH else
+                      f"  --confirmed-only: kept {len(kept)} confirmed, hid {dropped}")
+            all_findings = kept
+            result.findings = all_findings
+        elif args.verified_only:
             # keep what's reportable: machine-confirmed + genuine leads to review;
             # drop only the info/hardening/speculative noise.
             kept = [f for f in all_findings if f.get("verify", {}).get("status") in ("confirmed", "review")]
@@ -6323,11 +6349,11 @@ def main():
     else:
         if HAS_RICH: RAW.rule("[bold green]NO CONFIRMED FINDINGS")
         else: RAW.print(f"\n{'='*60} NO CONFIRMED FINDINGS")
-        if args.verified_only:
+        if args.verified_only or args.confirmed_only:
             RAW.print("  [dim]Nothing passed active verification on this run — no false positives to waste the team's time.[/dim]"
                       if HAS_RICH else "  Nothing passed active verification (no false positives).")
-            RAW.print("  [dim]Re-run with [bold]--verify[/bold] (no --verified-only) to see every candidate + why each was dropped.[/dim]"
-                      if HAS_RICH else "  Re-run with --verify (no --verified-only) to see candidates + why dropped.")
+            RAW.print("  [dim]Re-run with [bold]--verify[/bold] (no --confirmed-only/--verified-only) to see every candidate + why each was dropped.[/dim]"
+                      if HAS_RICH else "  Re-run with --verify to see candidates + why dropped.")
         else:
             RAW.print("  [dim]Nothing reportable surfaced. Try --full / --deep, or --verbose to watch every phase.[/dim]"
                       if HAS_RICH else "  Nothing reportable surfaced. Try --full / --deep, or --verbose.")

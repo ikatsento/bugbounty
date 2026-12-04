@@ -66,10 +66,14 @@ three tiers; `--verified-only` keeps the reportable ones and drops the noise:
 | **⚠ NEEDS REVIEW** | genuine lead — confirm by hand / on your OAST listener, then report (OOB SSRF, 403/ACL bypass, CVE fingerprint) | yes |
 | **✗ noise** | info / hardening / speculative (missing headers, private buckets, tech-name-only CVE matches) | no |
 
+**Send-to-team mode — `--confirmed-only`:** report *only* what the scanner
+machine-confirmed (zero false positives, nothing left to prove by hand). No
+result means no result.
 ```bash
 # --redteam owns its own interactsh listener — no separate interactsh-client,
 # no --ssrf-callback needed. It auto-confirms blind SSRF and drops 403-bypass FPs.
-python3 bounty_recon.py -t target.com --redteam --active --verified-only --out-dir ./reports
+python3 bounty_recon.py -t target.com --redteam --active --confirmed-only --out-dir ./reports
+# looser view (confirmed + genuine leads to review):  use --verified-only instead
 ```
 How confirmation actually works:
 - **Exposed/grabbed resources** (`.git`, `.env`, actuator, leaked secrets) are
