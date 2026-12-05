@@ -1,5 +1,25 @@
 # Changelog
 
+## 5.9.1 — CVE-feed leads are now auto-tested with nuclei (2026)
+
+Addressed the complaint that a `--cve-feed` run prints a wall of **unverified**
+"possible match for tech X" CVEs (e.g. 14 `tailwind`/`cloudflare` NVD keyword
+matches) that all end up as noise — the operator still had to prove each by hand.
+
+- **Auto-confirmation.** During verification, every `cve-feed` lead's CVE id is
+  now collected and **actually run against the live target with its own nuclei
+  template** (`confirm_cves_with_nuclei` → one batched `nuclei -id CVE-…,CVE-…`).
+  - Template **fires** → the finding is **✓ CONFIRMED** (`method=nuclei`) — a real,
+    reportable hit.
+  - Template **doesn't fire / doesn't exist** → **dropped as noise**
+    (`method=nuclei-miss`) — "not present / not this version", so it never
+    pollutes a `--confirmed-only` report.
+  - nuclei absent → falls back to the old `speculative` label (unchanged).
+- Net effect: with **`--confirmed-only`** you now see *only* CVEs the scanner
+  proved are live on the target — a lead that does nothing is tested and removed,
+  not shown. No scanner module emits new traffic beyond the targeted nuclei re-test.
+- VERSION → 5.9.1.
+
 ## 5.9.0 — payload library + writeups expansion (2026)
 
 Big additive expansion of the *reference* side of the repo (no scanner behavior

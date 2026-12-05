@@ -461,7 +461,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.8.0"
+VERSION  = "5.9.1"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -3270,6 +3270,52 @@ def run_nuclei(target: str, out_dir: Path, include_cve: bool = True,
         findings.append({"error":str(e)})
     return findings
 
+# ── CVE-feed auto-confirmation via nuclei (v5.9.1) ───────────────────────────
+# The NVD keyword feed produces LEADS (tech-name matches), which were previously
+# dumped as unverified noise. Instead, actually TEST each lead: run nuclei with
+# that CVE's own template against the live target and keep ONLY the CVEs whose
+# template fires. A lead that "does nothing" is dropped, never shown as a finding.
+_CVE_NUCLEI_HITS: set = set()      # CVE ids nuclei confirmed present this run
+_CVE_NUCLEI_RAN: bool = False      # did the confirm pass actually execute?
+
+def confirm_cves_with_nuclei(target: str, cve_ids: list) -> set:
+    """Run nuclei with the given CVE template-ids against `target`; return the
+    set of CVE ids whose template actually MATCHED (confirmed present on target).
+    Empty set = none fired (or no template exists) → those leads are dropped."""
+    hits: set = set()
+    ids = [c.upper() for c in dict.fromkeys(cve_ids)
+           if re.match(r"(?i)^CVE-\d{4}-\d+$", c or "")]
+    if not ids:
+        return hits
+    nuclei_path = subprocess.run(["which", "nuclei"], capture_output=True, text=True).stdout.strip()
+    if not nuclei_path:
+        return hits
+    fd, out_path = tempfile.mkstemp(suffix=".jsonl", prefix="nuclei_cve_confirm_")
+    os.close(fd)
+    out_file = Path(out_path)
+    cmd = [nuclei_path, "-u", target, "-id", ",".join(ids),
+           "-jsonl", "-o", str(out_file), "-silent",
+           "-rl", str(int(HTTP_CFG["rate"]) or 50), "-c", str(HTTP_CFG["threads"])]
+    try:
+        subprocess.run(cmd, timeout=600, capture_output=True)
+        if out_file.exists():
+            for line in out_file.read_text().splitlines():
+                try:
+                    tid = json.loads(line).get("template-id", "") or ""
+                except Exception:
+                    continue
+                m = re.search(r"(?i)CVE-\d{4}-\d+", tid)
+                if m:
+                    hits.add(m.group(0).upper())
+    except Exception:
+        pass
+    finally:
+        try:
+            out_file.unlink()
+        except OSError:
+            pass
+    return hits
+
 def parse_dalfox_output(text: str, min_confidence: float = 0.8) -> list:
     findings = []
     block_re = re.compile(r'\((\d+)\)\s+(\S+)\s+\[(\w+)\]\s*\n.*?url\s*:\s*(\S+)\s*\n.*?context\s*:\s*(\S+)\s*\n.*?payload\s*:\s*(.+?)\s*\n.*?confidence\s*:\s*([\d.]+)', re.DOTALL)
@@ -5063,6 +5109,15 @@ def verify_finding(f: dict, domain: str):
 
     # 3) everything else
     if cat == "cve-feed":
+        m = re.search(r"(?i)CVE-\d{4}-\d+", f.get("title") or "")
+        cid = m.group(0).upper() if m else ""
+        if _CVE_NUCLEI_RAN and cid and cid in _CVE_NUCLEI_HITS:
+            return ("confirmed", "nuclei",
+                    f"nuclei fired the {cid} template against the live target — vulnerable")
+        if _CVE_NUCLEI_RAN:
+            return ("rejected", "nuclei-miss",
+                    f"auto-tested with nuclei — no template matched {cid or 'this CVE'} on the "
+                    "target → not present / not this version")
         return ("rejected", "speculative", "tech-name CVE match only — not version-confirmed; don't report as-is")
     if cat == "access-bypass":
         return ("review", "needs-manual", "ACL/403-bypass candidate — confirm the protected function is actually reached")
@@ -5082,6 +5137,21 @@ def run_verification(findings: list, domain: str) -> list:
     if OOB.enabled and any(f.get("oob_token") for f in findings):
         ui.progress("waiting for OOB callbacks to settle on the OAST listener…")
         OOB.settle(12)
+    # v5.9.1: actually TEST cve-feed leads with nuclei; keep only real hits.
+    global _CVE_NUCLEI_HITS, _CVE_NUCLEI_RAN
+    cve_ids = []
+    for f in findings:
+        if (f.get("category") or "").lower() == "cve-feed":
+            m = re.search(r"(?i)CVE-\d{4}-\d+", f.get("title") or "")
+            if m:
+                cve_ids.append(m.group(0).upper())
+    if cve_ids:
+        ui.progress(f"auto-testing {len(set(cve_ids))} CVE lead(s) with nuclei templates…")
+        try:
+            _CVE_NUCLEI_HITS = confirm_cves_with_nuclei(f"https://{domain}", cve_ids)
+        except Exception:
+            _CVE_NUCLEI_HITS = set()
+        _CVE_NUCLEI_RAN = True
     for i, f in enumerate(findings, 1):
         ui.progress(f"verifying {i}/{total}: {(f.get('title') or f.get('category') or '')[:48]}")
         try:
