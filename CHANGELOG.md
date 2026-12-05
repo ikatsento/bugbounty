@@ -1,5 +1,22 @@
 # Changelog
 
+## 5.9.7 — menu simplified: EVERYTHING auto-combines + auto-AI (2026)
+
+Trimmed the menu per feedback: **EVERYTHING** already is the full run, so the separate
+"Full" preset and the manual "Combine reports" entry are gone, and EVERYTHING no longer
+asks about AI or merging — it just does both.
+
+- Menu presets now: **1 Passive · 2 Safe · 3 Aggressive · 4 🔥 EVERYTHING**, then
+  **5 Custom · 6 Tools audit · 0 Quit**. Default selection is EVERYTHING.
+- **EVERYTHING** (`4`): asks only for the target host(s) and output dir (+ one
+  scope-restrict confirm). It then auto-enables local-Ollama AI when present and, for
+  any number of hosts, **always produces ONE combined, AI-stitched report** — the merge
+  is automatic, filtered to exactly this run's outputs (deterministic `--out` stems),
+  so stale files in the dir are never pulled in.
+- `combine_reports(..., only=[...])` gained a stem allow-list for that scoped merge.
+- The `--combine DIR` CLI flag stays for manual/standalone merges.
+- VERSION → 5.9.7.
+
 ## 5.9.6 — interactive menu (run with no args) + polished TUI (2026)
 
 Run `python3 bounty_recon.py` with **no arguments** (or `--menu` / `-i`) and you get a

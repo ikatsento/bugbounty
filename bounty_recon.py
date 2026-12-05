@@ -461,7 +461,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.9.6"
+VERSION  = "5.9.7"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -4954,14 +4954,18 @@ def generate_json(result: ScanResult, out_path: Path):
 
 
 def combine_reports(src_dir: Path, out_dir: Path, stem: str,
-                    html: bool = True, sarif: bool = False):
-    """Merge every *.json scan report in src_dir into ONE combined report.
+                    html: bool = True, sarif: bool = False, only: list = None):
+    """Merge *.json scan reports in src_dir into ONE combined report.
     Findings are tagged with their host and de-duplicated; recon lists are unioned;
     per-host AI analyses are concatenated. FP policy is inherited from the source
-    reports (run the per-host scans with --confirmed-only for a clean merge)."""
+    reports (run the per-host scans with --confirmed-only for a clean merge).
+    `only` = list of file stems to include (others ignored) — used so an
+    EVERYTHING run merges exactly its own output, not stale reports in the dir."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    only_set = set(only or [])
     files = sorted(p for p in src_dir.glob("*.json")
-                   if not p.name.startswith(stem) and "combined" not in p.name)
+                   if not p.name.startswith(stem) and "combined" not in p.name
+                   and (not only_set or p.stem in only_set))
     if not files:
         RAW.print(f"  [yellow]No *.json reports found in {src_dir}[/yellow]"
                   if HAS_RICH else f"  No *.json reports found in {src_dir}")
@@ -6380,11 +6384,10 @@ def generate_manual_playbook(result: "ScanResult", domain: str, base_url: str,
 # ══════════════════════════════════════════════════════════════════════════════
 _MENU_PRESETS = [
     # key, icon, title, blurb, builder(host)->extra argv (host added by caller)
-    ("1", "🛰", "Passive recon",  "read-only OSINT — no probes sent",            ["--profile", "passive"]),
-    ("2", "🛡", "Safe scan",      "default modules, no active injection",        ["--profile", "safe"]),
-    ("3", "💥", "Aggressive",     "all modules + active injection",              ["--profile", "aggressive"]),
-    ("4", "🧰", "Full",           "every detection module (no OOB bundle)",       ["--full"]),
-    ("5", "🔥", "EVERYTHING",     "redteam + confirmed-only + AI + OOB + HTML",   ["__EVERYTHING__"]),
+    ("1", "🛰", "Passive recon",  "read-only OSINT — no probes sent",                 ["--profile", "passive"]),
+    ("2", "🛡", "Safe scan",      "default modules, no active injection",             ["--profile", "safe"]),
+    ("3", "💥", "Aggressive",     "all modules + active injection",                   ["--profile", "aggressive"]),
+    ("4", "🔥", "EVERYTHING",     "redteam · confirmed-only · AI · OOB · 1 report",   ["__EVERYTHING__"]),
 ]
 
 def _ask(prompt, default=""):
@@ -6423,17 +6426,16 @@ def _menu_table():
         t.add_column("Preset", style="bold", no_wrap=True)
         t.add_column("What it does", style="dim")
         for key, icon, title, blurb, _ in _MENU_PRESETS:
-            style = "bold red" if key == "5" else ""
+            style = "bold red" if key == "4" else ""
             t.add_row(key, icon, f"[{style}]{title}[/{style}]" if style else title, blurb)
-        t.add_row("6", "🎛", "Custom…", "pick individual modules yourself")
-        t.add_row("7", "🧩", "Combine reports", "merge ./reports JSON into ONE report")
-        t.add_row("8", "🔎", "Tools audit", "check which external tools are installed")
+        t.add_row("5", "🎛", "Custom…", "pick individual modules yourself")
+        t.add_row("6", "🔎", "Tools audit", "check which external tools are installed")
         t.add_row("0", "🚪", "Quit", "")
         RAW.print(t)
     else:
         for key, icon, title, blurb, _ in _MENU_PRESETS:
             RAW.print(f"  {key}) {title:14s} — {blurb}")
-        RAW.print("  6) Custom…   7) Combine reports   8) Tools audit   0) Quit")
+        RAW.print("  5) Custom…   6) Tools audit   0) Quit")
 
 # module key → (flag, label) for the custom picker
 _MENU_MODULES = [
@@ -6467,19 +6469,26 @@ def _collect_common(tokens, everything=False):
         tokens += ["--no-subdomains"]
     return out_dir
 
-def _run_everything_multi(hosts, out_dir):
-    """Orchestrate EVERYTHING across multiple hosts, then combine into ONE report."""
+def _run_everything_multi(hosts, out_dir, restrict=True):
+    """Orchestrate EVERYTHING across multiple hosts, then combine into ONE report.
+    AI (local Ollama) is auto-enabled when available — no prompt."""
     prov = model = ""
     try:
         prov, model = ai_detect_provider()
     except Exception:
         pass
-    use_ai = (prov == "ollama") and _ask_yn(f"AI via local Ollama ({model})?", default=True)
-    restrict = _ask_yn("Restrict each to its own host (no subdomain enumeration)?", default=True)
+    use_ai = (prov == "ollama")
+    if use_ai:
+        RAW.print(f"[green]✓ AI auto-enabled (Ollama {model})[/green]" if HAS_RICH
+                  else f"✓ AI auto-enabled (Ollama {model})")
     Path(out_dir).mkdir(parents=True, exist_ok=True)
+    stems = []
     for h in hosts:
+        stem = h.replace(".", "_")
+        stems.append(stem)
         cmd = [sys.executable, os.path.abspath(__file__), "-t", h,
-               "--redteam", "--confirmed-only", "--html", "--json", "--out-dir", out_dir]
+               "--redteam", "--confirmed-only", "--html", "--json",
+               "--out-dir", out_dir, "--out", stem]
         if restrict:
             cmd.append("--no-subdomains")
         if use_ai:
@@ -6487,9 +6496,10 @@ def _run_everything_multi(hosts, out_dir):
         RAW.print(f"\n[bold green]▶ scanning[/bold green] [bold]{h}[/bold] [dim](EVERYTHING)[/dim]"
                   if HAS_RICH else f"\n> scanning {h} (EVERYTHING)")
         subprocess.run(cmd)
-    RAW.print(f"\n[bold cyan]▶ merging {len(hosts)} report(s) into one…[/bold cyan]"
-              if HAS_RICH else f"\n> merging {len(hosts)} reports…")
-    combine_reports(Path(out_dir), Path(out_dir), "combined", html=True, sarif=False)
+    # Always produce ONE combined, AI-stitched report from exactly this run's files.
+    RAW.print(f"\n[bold cyan]▶ merging {len(hosts)} report(s) into ONE combined report…[/bold cyan]"
+              if HAS_RICH else f"\n> merging {len(hosts)} reports into one…")
+    combine_reports(Path(out_dir), Path(out_dir), "combined", html=True, sarif=False, only=stems)
 
 def interactive_menu() -> Optional[list]:
     """Show the TUI. Returns argv tokens for a single-target run, or None if it
@@ -6500,44 +6510,28 @@ def interactive_menu() -> Optional[list]:
         RAW.print("\n")
         _menu_banner()
         _menu_table()
-        choice = _ask("Select", "5")
+        choice = _ask("Select", "4")
         if choice == "0":
             return None
-        # ── Combine ──
-        if choice == "7":
-            d = _ask("Reports directory to merge", "./reports")
-            combine_reports(Path(d), Path(d), "combined", html=True, sarif=False)
-            return None
         # ── Tools audit ──
-        if choice == "8":
+        if choice == "6":
             host = _ask("Target (for org-scoped checks, optional)", "example.com")
             return ["-t", host, "--profile", "passive", "--tools", "--no-subdomains"]
-        # ── EVERYTHING ──
-        if choice == "5":
-            raw = _ask("Target host(s) — comma-separated for one combined report", "")
+        # ── EVERYTHING ── (full redteam + confirmed-only + AI + OOB + one combined report;
+        #   AI auto-enabled and the report is auto-combined — no extra questions.)
+        if choice == "4":
+            raw = _ask("Target host(s) — comma-separated for ONE combined report", "")
             hosts = [h.strip() for h in raw.split(",") if h.strip()]
             if not hosts:
                 RAW.print("[yellow]No target given — aborting.[/yellow]" if HAS_RICH else "No target — aborting.")
                 return None
             out_dir = _ask("Output directory", "./reports")
-            if len(hosts) > 1:
-                _run_everything_multi(hosts, out_dir)
-                return None
-            # single host EVERYTHING
-            prov = model = ""
-            try:
-                prov, model = ai_detect_provider()
-            except Exception:
-                pass
-            tokens = ["-t", hosts[0], "--redteam", "--confirmed-only", "--html", "--json",
-                      "--out-dir", out_dir]
-            if (prov == "ollama") and _ask_yn(f"AI via local Ollama ({model})?", default=True):
-                tokens += ["--ai-triage", "--ai-plan", "--ai-analyze", "--ai-provider", "ollama", "--ai-model", model]
-            if _ask_yn("Restrict to this host only (no subdomain enumeration)?", default=True):
-                tokens += ["--no-subdomains"]
-            return tokens
+            restrict = _ask_yn("Restrict to the given host(s) only (no subdomain enumeration)?", default=True)
+            # multi-host → scan each then auto-combine; single host → one report inline
+            _run_everything_multi(hosts, out_dir, restrict=restrict)
+            return None
         # ── Custom module picker ──
-        if choice == "6":
+        if choice == "5":
             host = _ask("Target host", "")
             if not host:
                 return None
