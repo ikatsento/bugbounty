@@ -471,7 +471,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.9.11"
+VERSION  = "5.10.0"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -3883,37 +3883,63 @@ def run_dalfox(urls: list, oob: str = "", active: bool = False, min_conf: float 
     return findings
 
 
-def run_sqlmap(urls: list, active: bool = False) -> list:
-    """Run sqlmap on parameterised URLs (active only — it is intrusive). Reports a
-    CONFIRMED sqli when sqlmap says a parameter is injectable."""
+def run_sqlmap(urls: list, active: bool = False, base_url: str = "") -> list:
+    """Run sqlmap at FULL depth on the discovered surface (active only — intrusive).
+    --level 5 --risk 3 covers every injection point (incl. cookies/headers) and the
+    high-risk payloads; tamper scripts beat common WAFs; --forms + --crawl let it
+    find and test POST forms even when no ?param URL was discovered (the common case
+    on SPA/auth-walled targets). Reports a CONFIRMED sqli when sqlmap says a
+    parameter is injectable."""
     exe = shutil.which("sqlmap")
-    urls = [u for u in dict.fromkeys(urls or []) if u.startswith("http") and "?" in u][:8]
-    if not exe or not active or not urls:
+    if not exe or not active:
         return []
-    findings = []
-    for u in urls:
-        cmd = [exe, "-u", u, "--batch", "--level", "2", "--risk", "2", "--random-agent",
-               "--smart", "--technique", "BEUST", "--timeout", "15", "--retries", "1",
-               "--disable-coloring", "-v", "0"]
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
-        except Exception:
-            continue
-        out = (r.stdout or "") + (r.stderr or "")
-        if re.search(r"is vulnerable|following injection point|back-end DBMS", out, re.I):
+    param_urls = [u for u in dict.fromkeys(urls or []) if u.startswith("http") and "?" in u][:8]
+    findings, seen = [], set()
+    _TAMPER = "space2comment,between,randomcase,charencode"
+
+    def _parse(out: str, target: str):
+        if re.search(r"is vulnerable|following injection point|back-end DBMS|identified the following injection", out, re.I):
             params = list(dict.fromkeys(re.findall(r"Parameter:\s*([^\s(]+)", out)))
             dbms_m = re.search(r"back-end DBMS:\s*(.+)", out)
             dbms = dbms_m.group(1).strip()[:60] if dbms_m else ""
+            key = (target, tuple(params))
+            if key in seen:
+                return
+            seen.add(key)
             findings.append({
                 "severity": "Critical", "category": "sqli",
                 "title": f"SQL injection confirmed by sqlmap{(' — ' + params[0]) if params else ''}",
-                "url": u,
+                "url": target,
                 "evidence": f"sqlmap confirmed an injection point{f'; DBMS: {dbms}' if dbms else ''}"
                             f"{'; params: ' + ', '.join(params) if params else ''}.",
                 "exploit": {"verdict": "yes", "impact": "Database injection confirmed by sqlmap.",
-                    "steps": [f"sqlmap -u '{u}' --batch --dbs   # then --dump the in-scope data only"]},
-                "command": f"sqlmap -u '{u}' --batch --level 2 --risk 2 --random-agent",
+                    "steps": [f"sqlmap -u '{target}' --batch --dbs   # then --dump the in-scope data only"]},
+                "command": f"sqlmap -u '{target}' --batch --level 5 --risk 3 --random-agent --tamper={_TAMPER}",
                 "remediation": "Use parameterised queries / prepared statements; least-privilege DB account."})
+
+    # 1. Every discovered parameterised URL, deep.
+    for u in param_urls:
+        cmd = [exe, "-u", u, "--batch", "--level", "5", "--risk", "3", "--random-agent",
+               "--smart", "--tamper", _TAMPER, "--timeout", "15", "--retries", "1",
+               "--disable-coloring", "-v", "0"]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=1200)
+        except Exception:
+            continue
+        _parse((r.stdout or "") + (r.stderr or ""), u)
+
+    # 2. No ?param URL found (SPA / auth-walled) — let sqlmap crawl + test forms
+    #    from the base URL so POST-body and form params still get covered.
+    if not param_urls and base_url:
+        cmd = [exe, "-u", base_url, "--batch", "--crawl", "2", "--forms",
+               "--level", "5", "--risk", "3", "--random-agent", "--smart",
+               "--tamper", _TAMPER, "--timeout", "15", "--retries", "1",
+               "--disable-coloring", "-v", "0"]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=1200)
+            _parse((r.stdout or "") + (r.stderr or ""), base_url + " (crawl+forms)")
+        except Exception:
+            pass
     return findings
 
 
@@ -3945,9 +3971,11 @@ def run_ghauri(urls: list, active: bool = False) -> list:
 
 
 def enrich_urls_with_tools(domain: str, base_url: str, cap: int = 3000) -> tuple:
-    """Pull URLs from the real discovery tools when installed — gau, waybackurls,
-    katana (light crawl) — so the injection/dalfox surface is as wide as the
-    stand-alone tools would find. Returns (urls, ran)."""
+    """Pull URLs from EVERY installed discovery tool so the injection/dalfox/nuclei
+    surface is as wide as a full manual recon chain would find. Passive sources
+    (gau, waybackurls) + deep crawlers (katana w/ JS parsing + known-files + form
+    extraction, gospider, hakrawler) + paramspider. De-duplicated with `uro` when
+    present. Returns (urls, ran)."""
     urls, ran = set(), []
     def _run(cmd, stdin=None, timeout=180):
         try:
@@ -3965,29 +3993,256 @@ def enrich_urls_with_tools(domain: str, base_url: str, cap: int = 3000) -> tuple
             if ln.startswith("http"): urls.add(ln.strip())
     if shutil.which("katana"):
         ran.append("katana")
-        for ln in _run(["katana", "-u", base_url, "-jc", "-silent", "-d", "2",
-                        "-timeout", "10"], timeout=240).splitlines():
+        # Deep crawl at FULL capability: JS crawling (-jc) + JS-file endpoint
+        # parsing (-jsl), known-files (robots/sitemap) (-kf all), automatic form
+        # filling (-aff) so POST/GET params surface, depth 3. These are the flags
+        # the stand-alone katana recon one-liner uses; the old -d 2 missed most of it.
+        kcmd = ["katana", "-u", base_url, "-jc", "-jsl", "-kf", "all", "-aff",
+                "-silent", "-d", "3", "-timeout", "10", "-c", str(HTTP_CFG.get("threads", 15))]
+        for ln in _run(kcmd, timeout=360).splitlines():
             if ln.startswith("http"): urls.add(ln.strip())
+    if shutil.which("gospider"):
+        ran.append("gospider")
+        # -q quiet, print URLs only; strip gospider's "[type] - URL" prefix
+        for ln in _run(["gospider", "-s", base_url, "-d", "3", "-c", "10",
+                        "--js", "--sitemap", "--robots", "-q", "-t", "10"],
+                       timeout=300).splitlines():
+            m = re.search(r"(https?://\S+)", ln)
+            if m: urls.add(m.group(1).strip())
+    if shutil.which("hakrawler"):
+        ran.append("hakrawler")
+        for ln in _run(["hakrawler", "-d", "3", "-subs", "-u"],
+                       stdin=base_url + "\n", timeout=240).splitlines():
+            if ln.startswith("http"): urls.add(ln.strip())
+    if shutil.which("paramspider"):
+        ran.append("paramspider")
+        # paramspider writes to results/<domain>.txt; read whatever it produced
+        _run(["paramspider", "-d", domain, "--subs", "-q"], timeout=180)
+        for cand in (Path("results") / f"{domain}.txt", Path(f"{domain}.txt")):
+            try:
+                if cand.exists():
+                    for ln in cand.read_text(errors="replace").splitlines():
+                        if ln.startswith("http"): urls.add(ln.strip())
+            except Exception:
+                pass
+    # Collapse near-duplicate URLs (same path, same param set) with uro when present
+    if shutil.which("uro") and urls:
+        deduped = _run(["uro"], stdin="\n".join(urls), timeout=120)
+        if deduped.strip():
+            urls = {ln.strip() for ln in deduped.splitlines() if ln.startswith("http")}
     # keep the parameterised ones first (they're what injection needs)
     out = [u for u in urls if "?" in u and "=" in u.split("?", 1)[1]]
     out += [u for u in urls if u not in out]
     return out[:cap], ran
 
 
+def run_arjun(endpoints: list, methods: str = "GET,POST") -> list:
+    """Active parameter discovery with arjun: brute-force HIDDEN parameter names
+    on each endpoint. Critical on SPA / auth-walled targets where gau/wayback find
+    nothing to inject into — arjun manufactures the parameter surface. Returns a
+    list of parameterised URLs (endpoint?found=param...) ready for injection."""
+    exe = shutil.which("arjun")
+    endpoints = [u.split("?")[0] for u in dict.fromkeys(endpoints or []) if u.startswith("http")][:20]
+    if not exe or not endpoints:
+        return []
+    out_urls = []
+    for ep in endpoints:
+        fd, outp = tempfile.mkstemp(suffix=".json", prefix="arjun_"); os.close(fd)
+        try:
+            subprocess.run([exe, "-u", ep, "-m", methods, "-oJ", outp, "-q",
+                            "--stable", "-t", "10"],
+                           capture_output=True, timeout=300)
+            data = json.loads(open(outp, errors="replace").read() or "{}")
+        except Exception:
+            data = {}
+        finally:
+            try: os.remove(outp)
+            except Exception: pass
+        # arjun JSON: {endpoint: {"params": [...], "method": "GET"}} (shape varies)
+        for key, info in (data.items() if isinstance(data, dict) else []):
+            params = info.get("params", []) if isinstance(info, dict) else []
+            if params:
+                qs = "&".join(f"{p}=1" for p in params[:12])
+                sep = "&" if "?" in key else "?"
+                out_urls.append(f"{key}{sep}{qs}")
+    return list(dict.fromkeys(out_urls))
+
+
+def run_nuclei_dast(urls: list, base_url: str = "", oob: str = "",
+                    out_dir: Path = None) -> list:
+    """Run nuclei's DAST / fuzzing engine (-dast) over the discovered URL surface.
+    This is nuclei's active injection engine: it fuzzes parameters for SQLi, XSS,
+    SSTI, command injection, SSRF, open-redirect, CRLF, LFI and more using the
+    fuzzing template set. The old code never enabled it (biggest missed capability).
+    Feeds the whole parameterised URL list via -l, plus the base URL."""
+    exe = shutil.which("nuclei")
+    if not exe:
+        return []
+    targets = [u for u in dict.fromkeys(urls or []) if u.startswith("http")]
+    # prioritise parameterised URLs; fall back to base_url so it still fuzzes paths
+    param_targets = [u for u in targets if "?" in u and "=" in u.split("?", 1)[1]]
+    feed = (param_targets or targets or ([base_url] if base_url else []))[:800]
+    if not feed:
+        return []
+    out_dir = out_dir or Path(tempfile.gettempdir())
+    fd_in, list_path = tempfile.mkstemp(suffix=".txt", prefix="nuclei_dast_in_"); os.close(fd_in)
+    Path(list_path).write_text("\n".join(feed))
+    fd_out, out_path = tempfile.mkstemp(suffix=".jsonl", prefix="nuclei_dast_"); os.close(fd_out)
+    # nuclei runs its OWN interactsh by default, so blind payloads self-confirm;
+    # no -iserver needed (that flag wants a full server URL, not an OAST subdomain).
+    cmd = [exe, "-l", list_path, "-dast", "-jsonl", "-o", out_path, "-silent",
+           "-rl", str(int(HTTP_CFG["rate"]) or 50), "-c", str(HTTP_CFG["threads"]),
+           "-timeout", "10"]
+    findings = []
+    try:
+        subprocess.run(cmd, timeout=1800, capture_output=True)
+        for line in Path(out_path).read_text(errors="replace").splitlines():
+            try:
+                n = json.loads(line)
+            except Exception:
+                continue
+            info = n.get("info", {})
+            findings.append({
+                "severity": (info.get("severity", "medium") or "medium").capitalize(),
+                "category": "nuclei-dast",
+                "title": f"DAST: {info.get('name', 'fuzzing match')}",
+                "url": n.get("matched-at", n.get("host", base_url)),
+                "evidence": (n.get("extracted-results") and
+                             f"extracted: {n.get('extracted-results')}") or
+                            info.get("description", "nuclei fuzzing template matched"),
+                "exploit": {"verdict": "yes",
+                    "impact": info.get("description", "Active fuzzing payload matched."),
+                    "steps": [f"nuclei -u '{n.get('matched-at','')}' -id {n.get('template-id','')} -dast"]},
+                "command": f"nuclei -l urls.txt -dast -id {n.get('template-id','')}",
+                "remediation": info.get("remediation", "Validate/encode parameter input; use allow-lists.")})
+    except Exception:
+        pass
+    finally:
+        for p in (list_path, out_path):
+            try: os.remove(p)
+            except Exception: pass
+    return findings
+
+
+def run_commix(urls: list, active: bool = False) -> list:
+    """Command-injection confirmation with commix (active only). Reports CONFIRMED
+    cmdi when commix identifies an injectable parameter."""
+    exe = shutil.which("commix")
+    urls = [u for u in dict.fromkeys(urls or []) if u.startswith("http") and "?" in u][:6]
+    if not exe or not active or not urls:
+        return []
+    findings = []
+    for u in urls:
+        try:
+            r = subprocess.run([exe, "-u", u, "--batch", "--level", "2",
+                                "--skip-waf", "--timeout", "15"],
+                               capture_output=True, text=True, timeout=600)
+        except Exception:
+            continue
+        out = (r.stdout or "") + (r.stderr or "")
+        if re.search(r"is vulnerable|injection point|appears to be injectable", out, re.I):
+            findings.append({
+                "severity": "Critical", "category": "cmdi",
+                "title": "OS command injection confirmed by commix",
+                "url": u,
+                "evidence": "commix reported the parameter injectable (OS command execution).",
+                "exploit": {"verdict": "yes", "impact": "Remote command execution via parameter.",
+                    "steps": [f"commix -u '{u}' --batch --os-shell   # in-scope PoC only"]},
+                "command": f"commix -u '{u}' --batch --level 2",
+                "remediation": "Never pass user input to a shell; use parameterised exec/allow-lists."})
+    return findings
+
+
+def run_crlfuzz(urls: list, active: bool = False) -> list:
+    """CRLF / HTTP-header injection with crlfuzz over the URL surface."""
+    exe = shutil.which("crlfuzz")
+    targets = [u for u in dict.fromkeys(urls or []) if u.startswith("http")][:400]
+    if not exe or not targets:
+        return []
+    findings = []
+    try:
+        r = subprocess.run([exe, "-s", "-c", str(HTTP_CFG.get("threads", 15))],
+                           input="\n".join(targets), capture_output=True, text=True, timeout=600)
+    except Exception:
+        return []
+    for ln in (r.stdout or "").splitlines():
+        m = re.search(r"(https?://\S+)", ln)
+        if m:
+            u = m.group(1)
+            findings.append({
+                "severity": "Medium", "category": "crlf",
+                "title": "CRLF / HTTP response-header injection",
+                "url": u,
+                "evidence": "crlfuzz injected a CR/LF sequence that reflected into the response headers.",
+                "exploit": {"verdict": "yes", "impact": "Header injection → cache poisoning / session fixation / XSS.",
+                    "steps": [f"crlfuzz -u '{u}' -v"]},
+                "command": f"crlfuzz -u '{u}'",
+                "remediation": "Strip CR/LF from values placed in response headers; use the framework's header API."})
+    return findings
+
+
+def run_kxss(urls: list) -> list:
+    """kxss: which parameters reflect XSS metacharacters unfiltered (fast lead,
+    passive — pairs with dalfox for confirmation)."""
+    exe = shutil.which("kxss")
+    targets = [u for u in dict.fromkeys(urls or []) if u.startswith("http") and "?" in u][:500]
+    if not exe or not targets:
+        return []
+    findings = []
+    try:
+        r = subprocess.run([exe], input="\n".join(targets),
+                           capture_output=True, text=True, timeout=300)
+    except Exception:
+        return []
+    for ln in (r.stdout or "").splitlines():
+        m = re.search(r"param:\s*(\S+).*?on\s+(https?://\S+)", ln, re.I) or \
+            re.search(r"(https?://\S+)", ln)
+        if not m:
+            continue
+        if m.lastindex == 2:
+            param, u = m.group(1), m.group(2)
+        else:
+            param, u = "?", m.group(1)
+        chars_m = re.search(r"unfiltered:\s*(.+)$", ln)
+        chars = chars_m.group(1).strip() if chars_m else "< > \" ' ( )"
+        findings.append({
+            "severity": "Low", "category": "xss-lead",
+            "title": f"Reflected XSS lead — param '{param}' reflects metacharacters unfiltered",
+            "url": u,
+            "evidence": f"kxss: param '{param}' reflects {chars} unescaped.",
+            "command": f"echo '{u}' | kxss   # then dalfox url '{u}' to confirm",
+            "remediation": "Context-aware output encoding; confirm exploitability with dalfox."})
+    return findings
+
+
 def run_external_injection(urls: list, oob: str = "", active: bool = False,
-                           min_conf: float = 0.8) -> tuple:
-    """Drive the installed external scanners. Returns (findings, ran) where `ran`
-    is the list of tools that actually executed (for the status line)."""
+                           min_conf: float = 0.8, base_url: str = "",
+                           out_dir: Path = None) -> tuple:
+    """Drive EVERY installed external scanner at full capability. Returns
+    (findings, ran) where `ran` is the list of tools that actually executed."""
     findings, ran = [], []
     if shutil.which("dalfox"):
         ran.append("dalfox")
         findings += run_dalfox(urls, oob=oob, active=active, min_conf=min_conf)
+    if shutil.which("kxss"):
+        ran.append("kxss")
+        findings += run_kxss(urls)
+    # nuclei's DAST fuzzing engine — SQLi/XSS/SSTI/cmdi/SSRF/CRLF/LFI on params.
+    if active and shutil.which("nuclei"):
+        ran.append("nuclei-dast")
+        findings += run_nuclei_dast(urls, base_url=base_url, oob=oob, out_dir=out_dir)
     if active and shutil.which("sqlmap"):
         ran.append("sqlmap")
-        findings += run_sqlmap(urls, active=active)
+        findings += run_sqlmap(urls, active=active, base_url=base_url)
     if active and shutil.which("ghauri"):
         ran.append("ghauri")
         findings += run_ghauri(urls, active=active)
+    if active and shutil.which("commix"):
+        ran.append("commix")
+        findings += run_commix(urls, active=active)
+    if shutil.which("crlfuzz"):
+        ran.append("crlfuzz")
+        findings += run_crlfuzz(urls, active=active)
     return findings, ran
 
 
@@ -6207,6 +6462,16 @@ EXTERNAL_TOOLS = [
      "arjun -u https://{domain}/api/ -m GET,POST -oT arjun.txt"),
     ("paramspider",  "params",    "pipx install paramspider",
      "paramspider -d {domain}"),
+    ("x8",           "params",    "cargo install x8",
+     "x8 -u 'https://{domain}/' -w ~/wordlists/params.txt   # brute-force hidden params"),
+    ("uro",          "triage",    "pipx install uro",
+     "cat gau.txt wayback.txt | uro | tee urls.txt   # collapse near-dup URLs"),
+    ("qsreplace",    "triage",    "go install github.com/tomnomnom/qsreplace@latest",
+     "cat urls.txt | qsreplace FUZZ   # swap every param value for injection"),
+    ("gospider",     "crawl",     "go install github.com/jaeles-project/gospider@latest",
+     "gospider -s https://{domain} -d 3 -c 10 --js --sitemap --robots -q"),
+    ("hakrawler",    "crawl",     "go install github.com/hakluke/hakrawler@latest",
+     "echo https://{domain} | hakrawler -d 3 -subs -u"),
     ("nuclei",       "scan",      "go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
      "nuclei -u https://{domain} -severity low,medium,high,critical -o nuclei.txt"),
     ("dalfox",       "xss",       "go install github.com/hahwul/dalfox/v2@latest",
@@ -6215,6 +6480,12 @@ EXTERNAL_TOOLS = [
      "sqlmap -u 'https://{domain}/?id=1' --batch --risk 3 --level 5 --random-agent --tamper=space2comment"),
     ("ghauri",       "sqli",      "pipx install ghauri",
      "ghauri -u 'https://{domain}/?id=1' --batch --dbs"),
+    ("commix",       "cmdi",      "pipx install commix  (or git clone commixproject/commix)",
+     "commix -u 'https://{domain}/?q=1' --batch --level 2   # command injection"),
+    ("crlfuzz",      "crlf",      "go install github.com/dwisiswant0/crlfuzz/cmd/crlfuzz@latest",
+     "echo https://{domain} | crlfuzz -s   # CRLF / header injection"),
+    ("kxss",         "xss",       "go install github.com/Emoe/kxss@latest",
+     "cat urls.txt | kxss   # which params reflect unfiltered XSS chars"),
     ("interactsh-client", "oob",  "go install github.com/projectdiscovery/interactsh/cmd/interactsh-client@latest",
      "interactsh-client -v    # use the generated OOB domain in blind SQLi/SSRF/XXE/RCE"),
     ("trufflehog",   "secrets",   "brew install trufflehog",
@@ -7360,6 +7631,18 @@ def main():
     if getattr(args, "deep", False):
         ui.phase("19b. Deep Active Injection")
         dtargets = active_param_targets(result, scan_urls, base_url)
+        # Active parameter discovery: when passive sources found few/no ?param URLs
+        # (SPA / auth-walled targets), arjun brute-forces HIDDEN params on the live
+        # endpoints so injection has a real surface to fire at.
+        if shutil.which("arjun"):
+            arjun_eps = list(dict.fromkeys(
+                [base_url] + [lh["url"] for lh in live]
+                + [e for e in (result.endpoints or []) if "?" not in e][:20]))
+            arjun_urls = run_arjun(arjun_eps)
+            if arjun_urls:
+                console.print(f"  arjun discovered {len(arjun_urls)} hidden-parameter URL(s)"
+                              if HAS_RICH else f"  arjun: {len(arjun_urls)} hidden-param URL(s)")
+                dtargets = list(dict.fromkeys(dtargets + arjun_urls))
         console.print(f"  Testing {len(dtargets)} parameterised URL(s) "
                       f"[{'ACTIVE: time/cmdi/OOB on' if args.active else 'safe: error/boolean/diff only'}]")
         for df in run_deep_injection(dtargets, oob=args.oob, active=args.active):
@@ -7371,7 +7654,8 @@ def main():
         # Full-capability external scanners: dalfox (WAF-evasion + DOM mining + blind),
         # sqlmap, ghauri — run the real tools, not a re-implementation.
         ext_findings, ran = run_external_injection(dtargets, oob=args.oob,
-                                                    active=args.active, min_conf=args.min_confidence)
+                                                    active=args.active, min_conf=args.min_confidence,
+                                                    base_url=base_url, out_dir=out_dir)
         if ran:
             console.print(f"  external scanners: {', '.join(ran)} "
                           f"→ {len(ext_findings)} finding(s)"

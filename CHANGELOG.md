@@ -1,5 +1,37 @@
 # Changelog
 
+## 5.10.0 — deeper discovery + injection: tools run at FULL capability (2026)
+
+Addresses the "0 findings, but the scanner isn't digging deep enough" case on
+SPA / auth-walled targets (e.g. a Next.js app behind Cloudflare that 307s everything
+to `/login` and where gau/wayback return **zero** parameterised URLs). The scanner now
+*manufactures* attack surface and exercises every installed tool at its deepest setting.
+
+- **nuclei DAST / fuzzing engine (`-dast`) — the biggest missed capability.** New
+  `run_nuclei_dast()` feeds the whole discovered URL list via `-l` and runs nuclei's
+  active fuzzing templates (SQLi, XSS, SSTI, command-injection, SSRF, CRLF, LFI, …) over
+  every parameter. The old flow only ran template-match mode on 3 base URLs and never
+  fuzzed a single parameter.
+- **Active parameter discovery with `arjun`.** New `run_arjun()` brute-forces HIDDEN
+  parameter names on live endpoints, then synthesises `endpoint?found=param…` URLs into
+  the injection surface — exactly what's needed when passive sources find nothing.
+- **Deeper crawling.** `enrich_urls_with_tools()` now runs katana at full capability
+  (`-jc -jsl -kf all -aff -d 3` — JS-file endpoint parsing, known-files, form filling),
+  plus `gospider` and `hakrawler` when present, `paramspider`, and `uro` de-duplication.
+  (Proven on the Next.js target: surfaces `/api/features`,
+  `/api/settings/credentials/connect`, `/login?callbackUrl=…` where gau returned 0.)
+- **Deeper sqlmap.** `--level 5 --risk 3` (was 2/2), tamper scripts
+  (`space2comment,between,randomcase,charencode`), and — when no `?param` URL exists —
+  `--crawl 2 --forms` so POST/form params still get tested.
+- **New injection tools wired in** (run when installed): `commix` (OS command injection,
+  active), `crlfuzz` (CRLF / header injection), `kxss` (reflected-metachar XSS leads).
+- **Tool registry expanded** (`EXTERNAL_TOOLS`, 19→28): added `x8`, `uro`, `qsreplace`,
+  `gospider`, `hakrawler`, `commix`, `crlfuzz`, `kxss` — so `--tools` and
+  `--install-missing` know about them too.
+- All new findings classify correctly under `--confirmed-only` (tool-proven → confirmed;
+  kxss leads → shown only under plain `--verify`). 70/70 tests still pass.
+- VERSION → 5.10.0.
+
 ## 5.9.11 — status-line fixes + merge main (2026)
 
 - **Status line no longer bleeds/wraps.** The live spinner budgets the full visible
