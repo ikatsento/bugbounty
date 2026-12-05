@@ -3,9 +3,9 @@
 ## 5.10.0 — deeper discovery + injection: tools run at FULL capability (2026)
 
 Addresses the "0 findings, but the scanner isn't digging deep enough" case on
-SPA / auth-walled targets (e.g. a Next.js app behind Cloudflare that 307s everything
-to `/login` and where gau/wayback return **zero** parameterised URLs). The scanner now
-*manufactures* attack surface and exercises every installed tool at its deepest setting.
+SPA / auth-walled targets where passive sources (gau/wayback) return **zero**
+parameterised URLs. The scanner now *manufactures* attack surface and exercises
+every installed tool at its deepest setting.
 
 - **nuclei DAST / fuzzing engine (`-dast`) — the biggest missed capability.** New
   `run_nuclei_dast()` feeds the whole discovered URL list via `-l` and runs nuclei's
