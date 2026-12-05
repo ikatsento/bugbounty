@@ -18,8 +18,8 @@ to `/login` and where gau/wayback return **zero** parameterised URLs). The scann
 - **Deeper crawling.** `enrich_urls_with_tools()` now runs katana at full capability
   (`-jc -jsl -kf all -aff -d 3` — JS-file endpoint parsing, known-files, form filling),
   plus `gospider` and `hakrawler` when present, `paramspider`, and `uro` de-duplication.
-  (Proven on the Next.js target: surfaces `/api/features`,
-  `/api/settings/credentials/connect`, `/login?callbackUrl=…` where gau returned 0.)
+  (On SPA targets this surfaces real API routes and redirect params that passive
+  sources miss entirely.)
 - **Deeper sqlmap.** `--level 5 --risk 3` (was 2/2), tamper scripts
   (`space2comment,between,randomcase,charencode`), and — when no `?param` URL exists —
   `--crawl 2 --forms` so POST/form params still get tested.
