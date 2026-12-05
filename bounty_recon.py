@@ -461,7 +461,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.9.9"
+VERSION  = "5.9.10"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -5133,13 +5133,15 @@ def generate_json(result: ScanResult, out_path: Path):
 
 
 def combine_reports(src_dir: Path, out_dir: Path, stem: str,
-                    html: bool = True, sarif: bool = False, only: list = None):
+                    html: bool = True, sarif: bool = False, only: list = None,
+                    ai: tuple = None):
     """Merge *.json scan reports in src_dir into ONE combined report.
-    Findings are tagged with their host and de-duplicated; recon lists are unioned;
-    per-host AI analyses are concatenated. FP policy is inherited from the source
-    reports (run the per-host scans with --confirmed-only for a clean merge).
-    `only` = list of file stems to include (others ignored) — used so an
-    EVERYTHING run merges exactly its own output, not stale reports in the dir."""
+    Findings are tagged with their host and de-duplicated; recon lists are unioned.
+    FP policy is inherited from the source reports (run per-host with --confirmed-only).
+    `only` = list of file stems to include (others ignored) — so an EVERYTHING run
+    merges exactly its own output, not stale reports in the dir.
+    `ai` = (provider, model): run ONE AI pass (triage + plan + deep analysis) over the
+    COMBINED findings, so the report shows a single stitched analysis — not per-host."""
     out_dir.mkdir(parents=True, exist_ok=True)
     only_set = set(only or [])
     files = sorted(p for p in src_dir.glob("*.json")
@@ -5194,6 +5196,24 @@ def combine_reports(src_dir: Path, out_dir: Path, stem: str,
     merged.summary = {"total": len(merged.findings), "critical": sev("Critical"),
                       "high": sev("High"), "medium": sev("Medium"),
                       "low": sev("Low"), "passed": 0}
+    # ONE AI pass over the COMBINED findings (triage + plan + deep analysis), so the
+    # final report carries a single stitched analysis rather than per-host fragments.
+    if ai and merged.findings:
+        provider, model = ai
+        RAW.print(f"\n[bold magenta]▶ AI analysis over the combined result ({provider}/{model})…[/bold magenta]"
+                  if HAS_RICH else f"\n> AI analysis over combined result ({provider}/{model})…")
+        try:
+            merged.ai_triage = run_ai_triage(merged.findings, provider, model, "Medium")
+        except Exception:
+            pass
+        try:
+            merged.ai_plan = ai_attack_plan(merged.target, merged.findings, provider, model)
+        except Exception:
+            pass
+        try:
+            merged.ai_analysis = ai_deep_analysis(merged, provider, model)
+        except Exception:
+            pass
     md = out_dir / f"{stem}.md"
     generate_markdown(merged, md)
     generate_json(merged, out_dir / f"{stem}.json")
@@ -6668,36 +6688,50 @@ def _collect_common(tokens, everything=False):
     return out_dir
 
 def _run_everything_multi(hosts, out_dir, restrict=True):
-    """Orchestrate EVERYTHING across multiple hosts, then combine into ONE report.
-    AI (local Ollama) is auto-enabled when available — no prompt."""
+    """Orchestrate EVERYTHING across multiple hosts and emit exactly ONE report.
+    Per-host scans run QUIET (output hidden) and write raw JSON into a hidden
+    `.scan_parts/` dir — never surfaced. AI runs ONCE over the COMBINED findings
+    (not per host). Only the final combined report is shown."""
     prov = model = ""
     try:
         prov, model = ai_detect_provider()
     except Exception:
         pass
     use_ai = (prov == "ollama")
-    if use_ai:
-        RAW.print(f"[green]✓ AI auto-enabled (Ollama {model})[/green]" if HAS_RICH
-                  else f"✓ AI auto-enabled (Ollama {model})")
-    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
+    parts = out / ".scan_parts"; parts.mkdir(parents=True, exist_ok=True)
+    RAW.print((f"[dim]Running EVERYTHING on {len(hosts)} host(s); per-host output hidden, "
+               f"{'AI on the combined result' if use_ai else 'no AI (Ollama not detected)'}.[/dim]")
+              if HAS_RICH else f"Running EVERYTHING on {len(hosts)} host(s) — per-host output hidden.")
     stems = []
-    for h in hosts:
+    for i, h in enumerate(hosts, 1):
         stem = h.replace(".", "_")
         stems.append(stem)
+        # per host: confirmed-only JSON into the hidden parts dir; NO per-host AI/HTML
         cmd = [sys.executable, os.path.abspath(__file__), "-t", h,
-               "--redteam", "--confirmed-only", "--html", "--json",
-               "--out-dir", out_dir, "--out", stem]
+               "--redteam", "--confirmed-only", "--json", "--out-dir", str(parts), "--out", stem]
         if restrict:
             cmd.append("--no-subdomains")
-        if use_ai:
-            cmd += ["--ai-triage", "--ai-plan", "--ai-analyze", "--ai-provider", "ollama", "--ai-model", model]
-        RAW.print(f"\n[bold green]▶ scanning[/bold green] [bold]{h}[/bold] [dim](EVERYTHING)[/dim]"
-                  if HAS_RICH else f"\n> scanning {h} (EVERYTHING)")
-        subprocess.run(cmd)
-    # Always produce ONE combined, AI-stitched report from exactly this run's files.
-    RAW.print(f"\n[bold cyan]▶ merging {len(hosts)} report(s) into ONE combined report…[/bold cyan]"
-              if HAS_RICH else f"\n> merging {len(hosts)} reports into one…")
-    combine_reports(Path(out_dir), Path(out_dir), "combined", html=True, sarif=False, only=stems)
+        RAW.print(f"[bold green]▶ [{i}/{len(hosts)}] scanning[/bold green] [bold]{h}[/bold] "
+                  f"[dim](this can take a few minutes)…[/dim]"
+                  if HAS_RICH else f"> [{i}/{len(hosts)}] scanning {h} (a few minutes)…")
+        try:
+            subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
+        except Exception as e:
+            RAW.print(f"  [yellow]! {h}: {e.__class__.__name__}[/yellow]" if HAS_RICH else f"  ! {h}: {e}")
+        # report just this host's finding count, read from its JSON
+        n = "?"
+        try:
+            n = json.loads((parts / f"{stem}.json").read_text()).get("summary", {}).get("total", "?")
+        except Exception:
+            pass
+        RAW.print(f"  [green]✓[/green] {h} — {n} confirmed finding(s)" if HAS_RICH
+                  else f"  done {h} — {n} confirmed finding(s)")
+    # ONE combined report + ONE AI pass over the merged result.
+    RAW.print(f"\n[bold cyan]▶ merging into ONE report + AI analysis…[/bold cyan]"
+              if HAS_RICH else "\n> merging into one report + AI analysis…")
+    combine_reports(parts, out, "combined", html=True, sarif=False, only=stems,
+                    ai=((prov, model) if use_ai else None))
 
 def interactive_menu() -> Optional[list]:
     """Show the TUI. Returns argv tokens for a single-target run, or None if it

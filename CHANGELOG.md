@@ -1,5 +1,20 @@
 # Changelog
 
+## 5.9.10 — EVERYTHING: one report only, AI over the combined result (2026)
+
+The menu's EVERYTHING flow now behaves like a single scan that happens to cover
+several hosts — you see one report and one analysis, nothing else.
+
+- **Per-host output hidden** — each host is scanned quietly (stdout captured) and its
+  raw JSON is written to a hidden `./reports/.scan_parts/` dir, never surfaced. The
+  screen shows only `▶ [i/N] scanning <host>…` → `✓ <host> — N confirmed finding(s)`.
+- **One AI pass over the COMBINED result** — AI triage + attack-plan + deep-analysis
+  run once on the merged findings (not per host), so the final report carries a single
+  stitched analysis. `combine_reports(ai=(provider, model))` drives it.
+- **Only the final combined report is produced** in the output dir
+  (`combined.md/.html/.json`); the per-host parts stay tucked away in `.scan_parts/`.
+- VERSION → 5.9.10.
+
 ## 5.9.9 — quieter startup: one-line tool status + install hint (2026)
 
 - The 20-line **External tool audit** no longer prints on every run. Startup now shows
