@@ -1,5 +1,19 @@
 # Changelog
 
+## 5.9.9 — quieter startup: one-line tool status + install hint (2026)
+
+- The 20-line **External tool audit** no longer prints on every run. Startup now shows
+  a single line — `🧰 Tools 20/20 ready`, or `🧰 Tools 18/20 ready — missing: … (run
+  --install-missing)` when something is absent.
+- The full per-tool list is shown only with an explicit **`--tools`** (removed the
+  auto-expand from the `--redteam` / `--full` bundles).
+- **`--install-missing`** now re-checks tools after installing, so the summary reflects
+  the post-install state in the same run.
+- `requirements.txt` documents that it installs the **Python libs only** — the CLI
+  binaries (subfinder/dalfox/nuclei/…) are Go/standalone and are installed by
+  `--install-missing` (go/pipx/brew/npm), not pip.
+- VERSION → 5.9.9.
+
 ## 5.9.8 — actually RUN the real tools (dalfox/sqlmap/ghauri + gau/katana) (2026)
 
 Until now the scanner used its own Python XSS/SQLi detectors (a subset) and only

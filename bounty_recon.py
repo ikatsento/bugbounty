@@ -461,7 +461,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.9.8"
+VERSION  = "5.9.9"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -6224,6 +6224,25 @@ def print_tool_audit(rows: list):
         for r in missing: RAW.print(f"  ✗ {r['tool']} — install: {r['install']}")
 
 
+def print_tool_summary(rows: list):
+    """One-line tool status at startup (the full per-tool list is only shown with
+    an explicit --tools). Names the missing ones + how to auto-install."""
+    present = [r for r in rows if r["installed"]]
+    missing = [r for r in rows if not r["installed"]]
+    ui._clear_status()
+    n, total = len(present), len(rows)
+    if not missing:
+        RAW.print(f"[green]🧰 Tools {n}/{total} ready[/green]" if HAS_RICH
+                  else f"Tools {n}/{total} ready")
+        return
+    names = ", ".join(r["tool"] for r in missing[:8]) + ("…" if len(missing) > 8 else "")
+    if HAS_RICH:
+        RAW.print(f"[yellow]🧰 Tools {n}/{total} ready[/yellow] [dim]— missing: {names}[/dim]  "
+                  f"[dim](run [bold]--install-missing[/bold] to auto-install, or --tools for the full list)[/dim]")
+    else:
+        RAW.print(f"Tools {n}/{total} ready — missing: {names} (run --install-missing, or --tools for details)")
+
+
 def _go_bin_dir() -> str:
     """Resolve Go's bin dir ($GOPATH/bin, else ~/go/bin)."""
     try:
@@ -6903,7 +6922,7 @@ def main():
     # --redteam: full coverage + manual playbook + every bypass module + deep injection
     if args.redteam:
         args.full = True
-        args.manual = args.tools = args.deep = args.content = True
+        args.manual = args.deep = args.content = True
         args.access_bypass = args.tls_downgrade = True
         args.all_hosts = True
         args.verify = True
@@ -6922,7 +6941,7 @@ def main():
         args.race = args.idor = args.lfi_xxe = args.wayback = args.param_mine = True
         args.cve = args.idn = args.cache_poison = args.lib_versions = True
         args.access_bypass = args.tls_downgrade = args.xss = True
-        args.manual = args.tools = args.deep = args.cve_feed = args.content = True
+        args.manual = args.deep = args.cve_feed = args.content = True
 
     # --deep needs the discovery modules to have something to test
     if args.deep:
@@ -6960,12 +6979,16 @@ def main():
                            "access_bypass","xss"] if getattr(args,m,False)]
     print_banner(domain, base_url, prof, mods_on, injection_on, args.active)
 
-    # 0. External tool audit (needed for the manual playbook too)
+    # 0. External tool audit (needed for the manual playbook too). Quiet by default:
+    #    a one-line summary; the full per-tool list only with an explicit --tools.
     tool_rows = check_external_tools(domain, org=(args.github_repo or "").split("/")[0])
-    if args.tools:
-        print_tool_audit(tool_rows)
     if args.install_missing:
         install_missing_tools(tool_rows)
+        tool_rows = check_external_tools(domain, org=(args.github_repo or "").split("/")[0])
+    if args.tools:
+        print_tool_audit(tool_rows)
+    else:
+        print_tool_summary(tool_rows)
 
     # 0b. OOB listener — own an interactsh session so blind SSRF/RCE self-confirms.
     if args.oob_confirm:
