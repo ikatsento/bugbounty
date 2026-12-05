@@ -6,15 +6,15 @@ import bounty_recon as b
 # ── S3 exploit verdict: private bucket must NOT be labelled exploitable ──────
 def test_s3_private_bucket_is_not_exploitable():
     f = {"category": "s3", "severity": "Info",
-         "detail": "Bucket exists but private: cody-prod", "url": "https://cody-prod.s3.amazonaws.com"}
-    exp = b.exploitation_for(f, "cody.fluttercee.com")
+         "detail": "Bucket exists but private: acme-prod", "url": "https://acme-prod.s3.amazonaws.com"}
+    exp = b.exploitation_for(f, "example.com")
     assert exp["verdict"] == "no"
 
 
 def test_s3_public_bucket_is_exploitable():
     f = {"category": "s3", "severity": "Critical",
-         "detail": "Cloud storage publicly readable: cody-open", "url": "https://cody-open.s3.amazonaws.com"}
-    exp = b.exploitation_for(f, "cody.fluttercee.com")
+         "detail": "Cloud storage publicly readable: acme-open", "url": "https://acme-open.s3.amazonaws.com"}
+    exp = b.exploitation_for(f, "example.com")
     assert exp["verdict"] == "yes"
 
 
@@ -25,13 +25,13 @@ def _patch_http_get(monkeypatch, responder):
 
 def test_cve_fp_308_path_echo_is_suppressed(monkeypatch):
     # Every product path 308-redirects to itself with the path in Location + body
-    # (the exact cody.fluttercee.com v4.8 false positive).
+    # (the v4.8 path-echo false positive).
     def responder(url):
         from urllib.parse import urlsplit
         path = urlsplit(url).path
         return (308, {"location": url.rstrip("/") + "/"}, path.encode())
     _patch_http_get(monkeypatch, responder)
-    findings = b.check_cve_fingerprints("https://cody.fluttercee.com")
+    findings = b.check_cve_fingerprints("https://example.com")
     assert [f for f in findings if f["category"] == "cve-fingerprint"] == []
 
 
