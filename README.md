@@ -244,15 +244,15 @@ Individual `--<module>` flags still work and can be combined with any profile.
 | `--ai-provider auto\|ollama\|groq\|anthropic` / `--ai-model` / `--ai-min-sev` | AI backend + scope |
 | `--html` / `--json` / `--sarif` | extra report formats (Markdown always written; SARIF 2.1.0 for CI) |
 | `--access-bypass` / `--tls-downgrade` | unauthenticated: 401/403 bypass — path-norm (~37 variants) + header spoof/combos + **HTTP method tampering**, **status-change aware** (flags the `403→302/405/500` tell, not just 200); https→http downgrade |
-| `--xss` | reflected-XSS surface: canary + metachar reflection matrix, context-classified (HTTP-only lead) |
-| `--manual` | write a per-target `*_MANUAL.md` by-hand playbook: recon→content→triage pipeline, 403→302 bypass matrix, per-class one-liners (curl/ffuf/sqlmap/dalfox/nuclei/wscat), red-team chaining matrix, OOB gate |
+| `--xss` | reflected-XSS surface: canary + metachar reflection matrix, context-classified. Under `--deep`, also runs **dalfox** at full capability (WAF-evasion + DOM mining + deep-DOM XSS + blind-XSS to OAST) when installed |
+| `--manual` | append the short credential-only by-hand section to the single report (cross-account IDOR, mass-assignment writes, MFA/rate-limit). The old separate `*_MANUAL.md` is gone — its techniques now run automatically |
 | `--tools` | audit 20 offensive CLIs (subfinder/httpx/katana/gau/gf/ffuf/dalfox/sqlmap/ghauri/nuclei/dnsx/naabu/arjun/interactsh/…) + target-wired install hints & one-liners |
-| `--redteam` | bundle: `--full` + `--manual` + `--deep` + `--content` + `--all-hosts` + `--api-exploit` + all bypass modules |
+| `--redteam` | bundle: `--full` + `--active` + `--deep` + `--content` + `--all-hosts` + `--api-exploit` + `--verify` + `--oob-confirm` + all bypass modules. Runs dalfox/sqlmap/ghauri + the OOB command-injection battery; never fires blind writes |
 | `--api-exploit` | auto-test discovered `/api/` endpoints: **missing authorization** (GET returns sensitive data with no token → CONFIRMED) + advertised write methods via `OPTIONS` (review). **GET/OPTIONS only — never fires blind PUT/POST/DELETE.** Auto-on under `--redteam` |
 | `--auth-a` / `--auth-b` | two accounts' auth headers (e.g. `--auth-a 'Cookie: session=…'`) → GET-only Autorize-style **IDOR/BOLA cross-user auto-diff** on API endpoints |
 | `--content` | brute-force hidden folders/files per host (~250-path list) + scan readable files for secrets (exposed-credential = High) |
 | `--max-hosts N` / `--all-hosts` | run the per-host modules against N live subdomains (default 25) / every live subdomain |
-| `--deep` | **deep active injection across ALL discovered params**: SQLi (error/boolean/time), command-injection, NoSQLi, LFI, open-redirect, SSRF, XSS, SSTI. Time/cmdi/OOB probes require `--active` |
+| `--deep` | **deep active injection across ALL discovered params**: SQLi (error/boolean/time), command-injection (OOB bypass battery), NoSQLi, LFI, open-redirect, SSRF, XSS, SSTI. **Also orchestrates the real external scanners** — dalfox (full), and under `--active` sqlmap + ghauri — parsing their output into findings. Time/cmdi/OOB probes require `--active` |
 | `--oob HOST` | OOB callback host (interactsh/Collaborator) for blind SSRF/command-injection (defaults to `--ssrf-callback`) |
 | `--cve-feed` | query the **live NVD CVE feed** for each detected technology (fresh CVE leads) |
 | `--update-templates` | run `nuclei -update-templates` first (grab the newest CVE templates) |
@@ -272,7 +272,9 @@ TLS (expiry, TLS 1.0/1.1, weak ciphers) · **CORS bypass matrix** · exposures
 SSTI · prototype pollution · race hints · IDOR · LFI/XXE surface · **cache poisoning** ·
 **outdated-JS-lib (retire.js-lite)** · entropy-gated JS secret scan · JWT audit ·
 Wayback + param mining · IDN homoglyph · CVE fingerprints · nuclei wrapper (OAST on) ·
-Dalfox/nuclei import · **AI 3-phase triage** · **AI attack plan**.
+**external scanner orchestration — runs dalfox (WAF-evasion + DOM mining + blind),
+sqlmap & ghauri at full capability and folds their results in** · Dalfox/nuclei import ·
+**AI 3-phase triage** · **AI attack plan**.
 
 ---
 

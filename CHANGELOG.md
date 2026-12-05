@@ -1,5 +1,27 @@
 # Changelog
 
+## 5.9.8 — actually RUN the real tools (dalfox/sqlmap/ghauri + gau/katana) (2026)
+
+Until now the scanner used its own Python XSS/SQLi detectors (a subset) and only
+*referenced* the tools in commands. It now **orchestrates the best-in-class tools at
+full capability** and folds their output into the report — so a `dalfox scan` you'd run
+by hand happens inside the pipeline.
+
+- **dalfox (full capability)** — `run_dalfox()` runs `dalfox pipe` with `--mining-dom
+  --deep-domxss --waf-evasion` and blind-XSS (`-b <OAST>`) when a listener is up, over
+  the whole discovered parameter surface. JSON PoCs → findings; **verified (`type:V`)
+  PoCs are confirmed**, reflected/grep are review leads.
+- **sqlmap + ghauri** — run on parameterised URLs under `--active`; a confirmed
+  injection → Critical `sqli` finding (with DBMS when sqlmap reports it).
+- **Discovery enrichment** — `enrich_urls_with_tools()` runs **gau / waybackurls /
+  katana** when installed to widen the URL set fed to injection/dalfox (not just the
+  built-in CDX fetch).
+- All of the above run in the Deep Active Injection phase (auto-on under `--redteam`),
+  each only if the tool is on PATH; the native detectors remain as fallback.
+- Report/README updated to describe orchestration (the stale `_MANUAL.md` and
+  "import-only" wording removed).
+- VERSION → 5.9.8.
+
 ## 5.9.7 — menu simplified: EVERYTHING auto-combines + auto-AI (2026)
 
 Trimmed the menu per feedback: **EVERYTHING** already is the full run, so the separate

@@ -461,7 +461,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.9.7"
+VERSION  = "5.9.8"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -3802,6 +3802,185 @@ def parse_dalfox_output(text: str, min_confidence: float = 0.8) -> list:
             "remediation":"Sanitise param values before DOM insertion; use textContent; enforce strict CSP"})
     return findings
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  EXTERNAL SCANNER ORCHESTRATION — actually RUN the best-in-class tools at full
+#  capability (not a Python re-implementation), parse their output into findings.
+#  dalfox (WAF-evasion + DOM mining + blind), sqlmap, ghauri. Each runs only if
+#  installed; otherwise the native detectors still cover the basics.
+# ══════════════════════════════════════════════════════════════════════════════
+def run_dalfox(urls: list, oob: str = "", active: bool = False, min_conf: float = 0.0) -> list:
+    """Run dalfox at FULL capability over the discovered parameter surface:
+    DOM mining (--mining-dom), deep DOM XSS (--deep-domxss), WAF evasion
+    (--waf-evasion), and blind XSS to our OAST (-b) when a listener is up.
+    Parses dalfox's JSON PoCs into findings (verified PoCs → confirmed)."""
+    exe = shutil.which("dalfox")
+    urls = [u for u in dict.fromkeys(urls or []) if u.startswith("http")][:30]
+    if not exe or not urls:
+        return []
+    fd, outp = tempfile.mkstemp(suffix=".json", prefix="dalfox_"); os.close(fd)
+    cmd = [exe, "pipe", "--format", "json", "--silence", "--no-color", "--no-spinner",
+           "--mining-dom", "--deep-domxss", "--waf-evasion", "--worker", "40",
+           "--timeout", "10", "-o", outp]
+    if oob:
+        cmd += ["-b", oob]
+    try:
+        subprocess.run(cmd, input=("\n".join(urls)).encode(),
+                       capture_output=True, timeout=1200)
+    except Exception:
+        try: os.remove(outp)
+        except Exception: pass
+        return []
+    data = ""
+    try:
+        data = open(outp, "r", errors="replace").read()
+    except Exception:
+        pass
+    finally:
+        try: os.remove(outp)
+        except Exception: pass
+    try:
+        arr = json.loads(data) if data.strip() else []
+    except Exception:
+        return parse_dalfox_output(data, 0.0)   # fallback to the legacy text parser
+    findings, seen = [], set()
+    for o in (arr if isinstance(arr, list) else []):
+        if not isinstance(o, dict):
+            continue
+        param = o.get("param") or o.get("inject_type") or "?"
+        poc = o.get("data") or o.get("poc") or ""
+        itype = o.get("inject_type") or o.get("type") or "XSS"
+        vtype = (o.get("type") or "").upper()          # V=verified, R=reflected, G=grep
+        sev = (o.get("severity") or ("High" if vtype == "V" else "Medium")).title()
+        if sev not in ("Critical", "High", "Medium", "Low", "Info"):
+            sev = "Medium"
+        key = (param, poc[:90])
+        if key in seen:
+            continue
+        seen.add(key)
+        verdict = "yes" if vtype == "V" else "manual"
+        findings.append({
+            "severity": sev, "category": "xss-dalfox",
+            "title": f"XSS (dalfox{'·verified' if vtype=='V' else ''}) — param '{param}' [{itype}]",
+            "url": (poc.split("?")[0] if poc else urls[0]),
+            "evidence": f"dalfox PoC: {poc[:220]}" + (f" | {o.get('cwe')}" if o.get("cwe") else ""),
+            "exploit": {"verdict": verdict,
+                "impact": "Reflected/DOM XSS triggered by dalfox." if vtype == "V"
+                          else "Reflection/sink reported by dalfox — confirm in a browser.",
+                "steps": [f"curl -s '{poc}'" if poc else f"dalfox url '{urls[0]}' --deep-domxss"]},
+            "command": f"dalfox url '{urls[0]}' --mining-dom --deep-domxss --waf-evasion"
+                       + (f" -b {oob}" if oob else ""),
+            "remediation": "Context-aware output encoding; strict CSP; avoid dangerous DOM sinks (innerHTML/eval)."})
+    return findings
+
+
+def run_sqlmap(urls: list, active: bool = False) -> list:
+    """Run sqlmap on parameterised URLs (active only — it is intrusive). Reports a
+    CONFIRMED sqli when sqlmap says a parameter is injectable."""
+    exe = shutil.which("sqlmap")
+    urls = [u for u in dict.fromkeys(urls or []) if u.startswith("http") and "?" in u][:8]
+    if not exe or not active or not urls:
+        return []
+    findings = []
+    for u in urls:
+        cmd = [exe, "-u", u, "--batch", "--level", "2", "--risk", "2", "--random-agent",
+               "--smart", "--technique", "BEUST", "--timeout", "15", "--retries", "1",
+               "--disable-coloring", "-v", "0"]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        except Exception:
+            continue
+        out = (r.stdout or "") + (r.stderr or "")
+        if re.search(r"is vulnerable|following injection point|back-end DBMS", out, re.I):
+            params = list(dict.fromkeys(re.findall(r"Parameter:\s*([^\s(]+)", out)))
+            dbms_m = re.search(r"back-end DBMS:\s*(.+)", out)
+            dbms = dbms_m.group(1).strip()[:60] if dbms_m else ""
+            findings.append({
+                "severity": "Critical", "category": "sqli",
+                "title": f"SQL injection confirmed by sqlmap{(' — ' + params[0]) if params else ''}",
+                "url": u,
+                "evidence": f"sqlmap confirmed an injection point{f'; DBMS: {dbms}' if dbms else ''}"
+                            f"{'; params: ' + ', '.join(params) if params else ''}.",
+                "exploit": {"verdict": "yes", "impact": "Database injection confirmed by sqlmap.",
+                    "steps": [f"sqlmap -u '{u}' --batch --dbs   # then --dump the in-scope data only"]},
+                "command": f"sqlmap -u '{u}' --batch --level 2 --risk 2 --random-agent",
+                "remediation": "Use parameterised queries / prepared statements; least-privilege DB account."})
+    return findings
+
+
+def run_ghauri(urls: list, active: bool = False) -> list:
+    """Run ghauri (fast SQLi) on parameterised URLs (active only)."""
+    exe = shutil.which("ghauri")
+    urls = [u for u in dict.fromkeys(urls or []) if u.startswith("http") and "?" in u][:8]
+    if not exe or not active or not urls:
+        return []
+    findings = []
+    for u in urls:
+        try:
+            r = subprocess.run([exe, "-u", u, "--batch", "--level", "2"],
+                               capture_output=True, text=True, timeout=600)
+        except Exception:
+            continue
+        out = (r.stdout or "") + (r.stderr or "")
+        if re.search(r"is vulnerable|injectable|parameter .* is vulnerable", out, re.I):
+            findings.append({
+                "severity": "Critical", "category": "sqli",
+                "title": "SQL injection confirmed by ghauri",
+                "url": u,
+                "evidence": "ghauri reported the parameter injectable.",
+                "exploit": {"verdict": "yes", "impact": "Database injection confirmed by ghauri.",
+                    "steps": [f"ghauri -u '{u}' --batch --dbs"]},
+                "command": f"ghauri -u '{u}' --batch --level 2",
+                "remediation": "Use parameterised queries / prepared statements."})
+    return findings
+
+
+def enrich_urls_with_tools(domain: str, base_url: str, cap: int = 3000) -> tuple:
+    """Pull URLs from the real discovery tools when installed — gau, waybackurls,
+    katana (light crawl) — so the injection/dalfox surface is as wide as the
+    stand-alone tools would find. Returns (urls, ran)."""
+    urls, ran = set(), []
+    def _run(cmd, stdin=None, timeout=180):
+        try:
+            r = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout)
+            return (r.stdout or "")
+        except Exception:
+            return ""
+    if shutil.which("gau"):
+        ran.append("gau")
+        for ln in _run(["gau", "--threads", "5", "--subs", domain]).splitlines():
+            if ln.startswith("http"): urls.add(ln.strip())
+    if shutil.which("waybackurls"):
+        ran.append("waybackurls")
+        for ln in _run(["waybackurls", domain], timeout=120).splitlines():
+            if ln.startswith("http"): urls.add(ln.strip())
+    if shutil.which("katana"):
+        ran.append("katana")
+        for ln in _run(["katana", "-u", base_url, "-jc", "-silent", "-d", "2",
+                        "-timeout", "10"], timeout=240).splitlines():
+            if ln.startswith("http"): urls.add(ln.strip())
+    # keep the parameterised ones first (they're what injection needs)
+    out = [u for u in urls if "?" in u and "=" in u.split("?", 1)[1]]
+    out += [u for u in urls if u not in out]
+    return out[:cap], ran
+
+
+def run_external_injection(urls: list, oob: str = "", active: bool = False,
+                           min_conf: float = 0.8) -> tuple:
+    """Drive the installed external scanners. Returns (findings, ran) where `ran`
+    is the list of tools that actually executed (for the status line)."""
+    findings, ran = [], []
+    if shutil.which("dalfox"):
+        ran.append("dalfox")
+        findings += run_dalfox(urls, oob=oob, active=active, min_conf=min_conf)
+    if active and shutil.which("sqlmap"):
+        ran.append("sqlmap")
+        findings += run_sqlmap(urls, active=active)
+    if active and shutil.which("ghauri"):
+        ran.append("ghauri")
+        findings += run_ghauri(urls, active=active)
+    return findings, ran
+
+
 def parse_nuclei_jsonl(text: str) -> list:
     findings, seen = [], set()
     for line in text.splitlines():
@@ -7093,6 +7272,12 @@ def main():
         wb_urls = fetch_wayback_params(domain)
         console.print(f"  Found {len(wb_urls)} historical parameterised URL(s)")
         all_endpoints.update(wb_urls[:200])
+        # Enrich with the real discovery tools (gau/waybackurls/katana) when present
+        tool_urls, ran_disc = enrich_urls_with_tools(domain, base_url)
+        if ran_disc:
+            console.print(f"  discovery tools ({', '.join(ran_disc)}) → {len(tool_urls)} URL(s)"
+                          if HAS_RICH else f"  discovery tools: {len(tool_urls)} URL(s)")
+            all_endpoints.update(tool_urls[:2000])
         if args.param_mine:
             live_param_urls = [lh["url"] for lh in live]
             all_params = mine_parameters(wb_urls + live_param_urls)
@@ -7114,6 +7299,16 @@ def main():
         for u in dtargets[:20]:
             for xf in detect_reflected_xss(u): all_findings.append(xf)
             for sf in detect_ssti(u):          all_findings.append(sf)
+        # Full-capability external scanners: dalfox (WAF-evasion + DOM mining + blind),
+        # sqlmap, ghauri — run the real tools, not a re-implementation.
+        ext_findings, ran = run_external_injection(dtargets, oob=args.oob,
+                                                    active=args.active, min_conf=args.min_confidence)
+        if ran:
+            console.print(f"  external scanners: {', '.join(ran)} "
+                          f"→ {len(ext_findings)} finding(s)"
+                          if HAS_RICH else f"  external scanners ({', '.join(ran)}): {len(ext_findings)}")
+        for xf in ext_findings:
+            all_findings.append(xf)
 
     # 19c. API endpoint auto-exploit (GET/OPTIONS only; never blind writes)
     if getattr(args, "api_exploit", False):
