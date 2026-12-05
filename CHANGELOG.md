@@ -1,5 +1,30 @@
 # Changelog
 
+## 5.9.2 — API endpoint auto-exploit + 2-account IDOR auto-diff (2026)
+
+Automates the access-control work the scanner used to leave as a "test these by
+hand" list — **safely**: GET/OPTIONS only, confirm-first, and it **never fires a
+blind PUT/POST/DELETE** at a live endpoint (that could destroy real data).
+
+- **`--api-exploit`** (auto-on under `--redteam`) — for every discovered `/api/`
+  endpoint:
+  - **Missing authorization** — GET with *no* credentials; if it returns a 200
+    JSON body containing sensitive keys (email/token/credential/PII/…) and isn't a
+    login wall, it's reported **High, ✓ CONFIRMED** (`category=missing-authz`).
+  - **Advertised write methods** — `OPTIONS` Allow header exposing PUT/DELETE/PATCH
+    is a **Low review lead** (`category=api-surface`). The scanner does **not**
+    execute the write — it tells you to test it with your own account.
+- **`--auth-a` / `--auth-b`** — supply two accounts' auth headers (e.g.
+  `--auth-a 'Cookie: session=…'`) to enable a **GET-only, Autorize-style IDOR/BOLA
+  auto-diff**: fetches each endpoint unauthenticated, as A, and as B, and flags
+  (a) data served without authentication (CONFIRMED) and (b) a user-scoped endpoint
+  returning the **same** private body to A and B (`category=idor`, review — confirm
+  it's A's data reaching B). Mass-assignment stays manual (it needs writes).
+- **Bug fix:** relative API endpoints (e.g. `/api/features?x=1`) were being turned
+  into the bogus host `https://api/features` for SSRF/injection probes — now
+  resolved against the real target origin.
+- VERSION → 5.9.2.
+
 ## 5.9.1 — CVE-feed leads are now auto-tested with nuclei (2026)
 
 Addressed the complaint that a `--cve-feed` run prints a wall of **unverified**

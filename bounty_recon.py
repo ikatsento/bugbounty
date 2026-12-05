@@ -461,7 +461,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.9.1"
+VERSION  = "5.9.2"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -2221,8 +2221,16 @@ def active_param_targets(result: "ScanResult", scan_urls: list, base_url: str,
     Pulls from result.endpoints (wayback/JS), live hosts and scan URLs. When a
     host has mined param NAMES but no parameterised URL, synthesises test URLs so
     injection still has something to fire at."""
-    from urllib.parse import urlsplit
+    from urllib.parse import urlsplit, urljoin
     targets, seen = [], set()
+    # Resolve relative endpoints (e.g. "/api/features?x=1") against the TARGET
+    # origin — never prepend "https://" onto a path, which used to turn
+    # "/api/features" into host "api" (the bogus https://api/features SSRF probe).
+    _sp = urlsplit(base_url)
+    _origin = f"{_sp.scheme or 'https'}://{_sp.netloc}" if _sp.netloc else base_url.rstrip('/')
+
+    def _abs(u: str) -> str:
+        return u if u.startswith("http") else urljoin(_origin + "/", u.lstrip("/"))
 
     def _add(u):
         if not u or u in seen:
@@ -2235,7 +2243,7 @@ def active_param_targets(result: "ScanResult", scan_urls: list, base_url: str,
         _add(base_url)
     for u in (result.endpoints or []):
         if "?" in u and "=" in u.split("?", 1)[1]:
-            _add(u if u.startswith("http") else "https://" + u.lstrip("/"))
+            _add(_abs(u))
     for u in scan_urls:
         if "?" in u and "=" in u.split("?", 1)[1]:
             _add(u)
@@ -2245,7 +2253,7 @@ def active_param_targets(result: "ScanResult", scan_urls: list, base_url: str,
         roots = list(dict.fromkeys([base_url] + scan_urls[:3]
                                    + [u for u in (result.endpoints or []) if "?" not in u][:5]))
         for root in roots[:4]:
-            root = root if root.startswith("http") else "https://" + root.lstrip("/")
+            root = _abs(root)
             qs = "&".join(f"{p}=1" for p in mined[:8])
             _add(f"{root}{'&' if '?' in root else '?'}{qs}")
     return targets[:max_urls]
@@ -2287,6 +2295,169 @@ def run_deep_injection(targets: list, oob: str = "", active: bool = False,
                 if f:
                     findings.append(f)
     return findings
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# v5.9.2: API endpoint auto-exploit — automate the "manual" access-control work
+# SAFE BY DESIGN: GET + OPTIONS only. It NEVER auto-fires PUT/POST/DELETE at a
+# live endpoint (that could delete/overwrite real data). Confirm-first: a finding
+# is only CONFIRMED when a response actually returns sensitive data.
+# ══════════════════════════════════════════════════════════════════════════════
+_SENSITIVE_KEY_RE = re.compile(
+    r'"(?:e-?mail|phone|tel|token|secret|api[_-]?key|password|passwd|credential|'
+    r'ssn|iban|card|cvv|access[_-]?token|refresh[_-]?token|private[_-]?key|'
+    r'first[_-]?name|last[_-]?name|full[_-]?name|date[_-]?of[_-]?birth|dob|'
+    r'address|session|authToken|bearer)"\s*:', re.I)
+_AUTHWALL_RE = re.compile(
+    r'(sign[\s_-]?in|log[\s_-]?in|unauthor|forbidden|access denied|'
+    r'please authenticate|not authenticated|csrf|<!doctype html|<html)', re.I)
+
+def _header_list_to_dict(items) -> dict:
+    """Turn ['Cookie: a=b', 'Authorization: Bearer x'] into a headers dict."""
+    out = {}
+    for s in (items or []):
+        if ":" in s:
+            k, v = s.split(":", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+def _api_endpoints_for(result, base_url: str, limit: int = 40) -> list:
+    from urllib.parse import urlsplit, urljoin
+    sp = urlsplit(base_url)
+    origin = f"{sp.scheme or 'https'}://{sp.netloc}" if sp.netloc else base_url.rstrip("/")
+    eps = []
+    for e in (result.endpoints or []):
+        if "/api/" in e or e.rstrip("/").endswith("/api"):
+            full = e if e.startswith("http") else urljoin(origin + "/", e.lstrip("/"))
+            if urlsplit(full).netloc == sp.netloc:
+                eps.append(full.split("#")[0])
+    return list(dict.fromkeys(eps))[:limit]
+
+def _sensitive_keys_in(body: str) -> list:
+    return sorted({m.strip('": ').lower() for m in _SENSITIVE_KEY_RE.findall(body or "")})[:8]
+
+def auto_test_api_endpoints(result, base_url: str) -> list:
+    """Unauthenticated auto-probe of every discovered /api/ endpoint:
+      (1) MISSING AUTHORIZATION — GET returns sensitive data with no token → CONFIRMED.
+      (2) Dangerous write methods ADVERTISED via OPTIONS Allow header → review lead
+          (we do NOT execute the write — that would be destructive)."""
+    findings = []
+    eps = _api_endpoints_for(result, base_url)
+    for url in eps:
+        try:
+            st, hh, bo = http_get(url, follow=False, timeout=10)
+        except Exception:
+            continue
+        body = bo.decode("utf-8", "replace")[:40000] if bo else ""
+        ctype = (hh.get("content-type") or "").lower()
+        is_json = ("json" in ctype) or body.strip()[:1] in "[{"
+        keys = _sensitive_keys_in(body)
+        path = urlparse(url).path
+        # (1) broken access control — private data served with no auth
+        if st == 200 and is_json and keys and not _AUTHWALL_RE.search(body):
+            findings.append({
+                "severity": "High", "category": "missing-authz",
+                "title": f"Unauthenticated API returns sensitive data: {path}",
+                "url": url,
+                "evidence": f"HTTP 200 {ctype or 'json'} with NO auth; sensitive keys: {', '.join(keys)}",
+                "exploit": {"verdict": "yes",
+                    "impact": "Broken access control — private/user data reachable with no authentication.",
+                    "steps": [f"curl -s '{url}'   # no Authorization/Cookie → returns the keys above"]},
+                "remediation": "Require authentication AND per-object authorization before returning data."})
+        # (2) OPTIONS — advertise dangerous methods (SAFE: we never send the write)
+        try:
+            os_, oh, _ = http_get(url, method="OPTIONS", follow=False, timeout=8)
+            allow = (oh.get("allow") or oh.get("access-control-allow-methods") or "").upper()
+        except Exception:
+            allow = ""
+        dangerous = [m for m in ("PUT", "DELETE", "PATCH", "POST") if m in allow]
+        if dangerous:
+            findings.append({
+                "severity": "Low", "category": "api-surface",
+                "title": f"Write methods advertised on {path}: {', '.join(dangerous)}",
+                "url": url,
+                "evidence": f"OPTIONS Allow: {allow} — state-changing methods exposed (not executed by the scanner).",
+                "exploit": {"verdict": "manual",
+                    "impact": "Potential unauthenticated/broken-authz write — test by hand WITH YOUR OWN account.",
+                    "steps": [f"# With your own session, carefully test one of: {', '.join(dangerous)} {url}",
+                              "# Confirm authz + mass-assignment (see Payloads/mass_assignment.txt). Do NOT run blind writes."]},
+                "remediation": "Restrict and authorize state-changing methods; disable unused verbs."})
+    return findings
+
+def auto_idor_diff(result, base_url: str, auth_a: dict, auth_b: dict) -> list:
+    """Authenticated 2-account access-control auto-diff (GET-only, Autorize-style).
+    Fetches each /api/ endpoint unauth, as A, and as B, then classifies:
+      - unauth already returns A-grade data   → missing authentication (CONFIRMED)
+      - A and B get IDENTICAL sensitive bodies on a user-scoped endpoint
+                                               → possible cross-user exposure (REVIEW)
+    GET-only on purpose: proving BOLA by writing would be destructive. Mass-
+    assignment (needs writes) stays in the manual playbook."""
+    import hashlib
+    findings = []
+    if not (auth_a and auth_b):
+        return findings
+    eps = _api_endpoints_for(result, base_url)
+    def _get(url, hdr):
+        try:
+            st, hh, bo = http_get(url, headers=hdr or None, follow=False, timeout=10)
+            return st, (hh.get("content-type") or "").lower(), bo.decode("utf-8", "replace")[:40000] if bo else ""
+        except Exception:
+            return 0, "", ""
+    for url in eps:
+        path = urlparse(url).path
+        ua_st, ua_ct, ua_b = _get(url, None)
+        a_st, a_ct, a_b = _get(url, auth_a)
+        b_st, b_ct, b_b = _get(url, auth_b)
+        a_keys = _sensitive_keys_in(a_b)
+        a_json = ("json" in a_ct) or a_b.strip()[:1] in "[{"
+        # missing authentication: unauth gets the same sensitive payload as A
+        if (a_st == 200 and a_json and a_keys and ua_st == 200
+                and _similar(ua_b, a_b) and not _AUTHWALL_RE.search(ua_b)):
+            findings.append({
+                "severity": "High", "category": "missing-authz",
+                "title": f"Endpoint served without authentication: {path}",
+                "url": url,
+                "evidence": f"Unauthenticated body ≈ authenticated body ({len(ua_b)}B≈{len(a_b)}B); keys: {', '.join(a_keys)}",
+                "exploit": {"verdict": "yes", "impact": "Broken authentication — data returned with no session.",
+                    "steps": [f"curl -s '{url}'   # no creds → same data account A sees"]},
+                "remediation": "Require a valid session; do not serve user data to anonymous requests."})
+            continue
+        # possible cross-user exposure: A and B get IDENTICAL sensitive, user-scoped data
+        if (a_st == 200 and b_st == 200 and a_json and a_keys
+                and _hash(a_b) == _hash(b_b) and not _similar(ua_b, a_b)
+                and _PRIVATE_EP_RE.search(path)):
+            findings.append({
+                "severity": "High", "category": "idor",
+                "title": f"Possible cross-user data exposure (BOLA): {path}",
+                "url": url,
+                "evidence": (f"User-scoped endpoint returns the SAME body to account A and account B "
+                             f"({len(a_b)}B), but differs from anonymous — not isolated per user. Keys: {', '.join(a_keys)}"),
+                "exploit": {"verdict": "manual",
+                    "impact": "Two different users receive identical private data — confirm it's A's data shown to B.",
+                    "steps": [f"# Compare as A vs B in Burp: {url}",
+                              "# Confirm the body is user-A-specific data reaching user B (see writeups/access-control.md)."]},
+                "remediation": "Scope every object to the authenticated principal; enforce per-object authorization."})
+    return findings
+
+def _hash(s: str) -> str:
+    import hashlib
+    return hashlib.sha1((s or "").encode("utf-8", "replace")).hexdigest()
+
+def _similar(a: str, b: str, tol: float = 0.05) -> bool:
+    """Rough body-equality: identical hash, or within `tol` length and same prefix."""
+    a, b = a or "", b or ""
+    if not a and not b:
+        return False
+    if _hash(a) == _hash(b):
+        return True
+    la, lb = len(a), len(b)
+    if max(la, lb) == 0:
+        return False
+    return abs(la - lb) / max(la, lb) <= tol and a[:200] == b[:200]
+
+_PRIVATE_EP_RE = re.compile(
+    r'/(me|account|profile|user|users|setting|credential|memory|preference|'
+    r'notification|storage|billing|payment|order|invoice|token|secret|session)s?\b', re.I)
 
 
 # ── NEW: Wayback canary parameter extraction ──────────────────────────────────
@@ -4113,6 +4284,8 @@ FRAMEWORK_MAP = {
     "rce":                 ("T1059 Command & Scripting",        "A03:2021 Injection",               "WSTG-INPV-12"),
     "nosqli":              ("T1190 Exploit Public-Facing App",  "A03:2021 Injection",               "WSTG-INPV-05"),
     "access-bypass":       ("T1190 Exploit Public-Facing App",  "A01:2021 Broken Access Control",   "WSTG-ATHZ-02"),
+    "missing-authz":       ("T1190 Exploit Public-Facing App",  "A01:2021 Broken Access Control",   "WSTG-ATHZ-01"),
+    "api-surface":         ("T1595 Active Scanning",            "A01:2021 Broken Access Control",   "WSTG-CONF-06"),
     "cve-feed":            ("T1595.002 Vulnerability Scanning", "A06:2021 Vulnerable Components",   "WSTG-INFO-09"),
 }
 
@@ -5858,6 +6031,17 @@ def main():
     ap.add_argument("--redteam",              action="store_true",
                     help="Red-team bundle: --full + --manual + all bypass modules + TLS-downgrade + --verify")
     ap.add_argument("--full",                 action="store_true", help="Enable ALL optional modules")
+    # ── v5.9.2: API endpoint auto-exploit (GET/OPTIONS only; never blind writes) ─
+    ap.add_argument("--api-exploit",          action="store_true", dest="api_exploit",
+                    help="Auto-test discovered /api/ endpoints: unauthenticated data exposure "
+                         "(missing authz) + advertised write methods (OPTIONS). GET/OPTIONS only — "
+                         "never fires blind PUT/POST/DELETE. Auto-on under --redteam.")
+    ap.add_argument("--auth-a",               action="append", dest="auth_a", metavar="HEADER",
+                    help="Account-A auth header for 2-account IDOR/BOLA auto-diff, e.g. "
+                         "--auth-a 'Cookie: session=...' (repeatable). Needs --auth-b too.")
+    ap.add_argument("--auth-b",               action="append", dest="auth_b", metavar="HEADER",
+                    help="Account-B auth header (repeatable). With --auth-a, enables GET-only "
+                         "cross-user access-control diffing on discovered API endpoints.")
     # ── v4.0: profiles, concurrency, safety gate, output ──────────────────────
     ap.add_argument("--profile",              choices=["passive","safe","aggressive"], default=None,
                     help="passive=read-only recon; safe=+non-destructive probes; aggressive=+injection/active (implies --active)")
@@ -5921,6 +6105,7 @@ def main():
         args.all_hosts = True
         args.verify = True
         args.oob_confirm = True   # auto-confirm blind SSRF/RCE if interactsh-client is present
+        args.api_exploit = True   # auto-test discovered API endpoints (GET/OPTIONS only)
 
     # --verified-only / --confirmed-only imply running verification
     if args.verified_only or args.confirmed_only:
@@ -6304,6 +6489,24 @@ def main():
         for u in dtargets[:20]:
             for xf in detect_reflected_xss(u): all_findings.append(xf)
             for sf in detect_ssti(u):          all_findings.append(sf)
+
+    # 19c. API endpoint auto-exploit (GET/OPTIONS only; never blind writes)
+    if getattr(args, "api_exploit", False):
+        ui.phase("19c. API Endpoint Auto-Exploit")
+        n0 = len(all_findings)
+        for f in auto_test_api_endpoints(result, base_url):
+            all_findings.append(f)
+        auth_a = _header_list_to_dict(getattr(args, "auth_a", None))
+        auth_b = _header_list_to_dict(getattr(args, "auth_b", None))
+        if auth_a and auth_b:
+            console.print("  2-account IDOR/BOLA auto-diff (GET-only) enabled")
+            for f in auto_idor_diff(result, base_url, auth_a, auth_b):
+                all_findings.append(f)
+        elif auth_a or auth_b:
+            console.print("  [dim]--auth-a and --auth-b are both required for the IDOR auto-diff; skipping it.[/dim]"
+                          if HAS_RICH else "  (need both --auth-a and --auth-b for IDOR diff; skipping)")
+        console.print(f"  API auto-exploit produced {len(all_findings)-n0} finding(s) "
+                      "[GET/OPTIONS only — no blind writes]")
 
     # 20. S3
     if args.s3:
