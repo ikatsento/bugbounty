@@ -46,7 +46,7 @@ the top hunters actually use:
 - Intigriti **Bug Bytes** newsletter · tldrsec.com · hackerone.com/disclosed
 - Godfather Orwa, Jhaddix, Stök, InsiderPhD, LiveOverflow (YouTube)
 
-**Tool catalog:** the full, categorized, de-duplicated list of ~400 tools lives in
+**Tool catalog:** the full, categorized, de-duplicated list of 475+ tools lives in
 [`TOOLS.md`](./TOOLS.md). Below is only the *proven-pipeline* subset.
 
 ---
@@ -129,6 +129,12 @@ subfinder -d target.com -silent | anew subs.txt | notify -silent
 ---
 
 ## 2. Payloads by Class
+
+> This section is the quick-reference. The **full per-class payload library** (37
+> files, copy-paste ready) is indexed in [`Payloads/INDEX.md`](./Payloads/INDEX.md), the
+> **landmark-techniques-by-year (2015→2026)** map is in
+> [`writeups/technique-radar-2015-2026.md`](./writeups/technique-radar-2015-2026.md), and
+> per-class deep dives live in [`writeups/`](./writeups/README.md).
 
 ### XSS
 ```html

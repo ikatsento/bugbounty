@@ -1,0 +1,38 @@
+# Clickjacking / UI Redress — only reportable with a sensitive, framable action
+# Standalone "X-Frame-Options missing" is N/A on most programs. You need a
+# framable page where one or two clicks cause a real state change.
+# Authorized targets only.
+
+# ── 1. Is the page framable? ───────────────────────────────────────────────────
+# Missing BOTH:   X-Frame-Options: DENY|SAMEORIGIN   and
+#                 Content-Security-Policy: frame-ancestors 'none'|'self'
+# Check:
+# curl -sI https://target/sensitive-action | grep -iE 'x-frame-options|frame-ancestors'
+
+# ── 2. Minimal framing PoC ─────────────────────────────────────────────────────
+<html><body>
+  <style>
+    iframe{position:absolute;top:0;left:0;width:1000px;height:800px;opacity:0.1;z-index:2;}
+    #decoy{position:absolute;top:/*align to the real button*/ 300px;left:200px;z-index:1;}
+  </style>
+  <div id="decoy"><button>Click here to win!</button></div>
+  <iframe src="https://target.com/account/delete"></iframe>
+</body></html>
+# Set opacity:0 for the real PoC; 0.1 to visually align the decoy during testing.
+
+# ── 3. Sensitive actions worth framing ────────────────────────────────────────
+# Delete account, change email, disable 2FA, transfer funds, grant access,
+# "connect app" / OAuth consent (one-click authorize → account link).
+
+# ── 4. Drag-and-drop / multi-step UI redress ──────────────────────────────────
+# Where a single click isn't enough, chain framed drag-drop or a "double-click"
+# to fill then submit (classic Facebook/OAuth clickjacks).
+
+# ── 5. Combine with other bugs ─────────────────────────────────────────────────
+# - Clickjack the OAuth "Authorize" → silent account link (chain with oauth_saml.txt).
+# - Frame a CSRF-protected action the victim completes the token for by clicking.
+# - Clickjack a self-XSS trigger (victim pastes/clicks) → stored XSS.
+
+# ── CONFIRM ───────────────────────────────────────────────────────────────────
+# Record a video/GIF: the framed page, the overlay, and the real server-side state
+# change after the victim's click. No sensitive action = not reportable.

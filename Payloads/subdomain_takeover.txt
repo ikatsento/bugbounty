@@ -1,0 +1,63 @@
+# Subdomain Takeover & DNS-level Takeovers
+# A dangling DNS record (CNAME/NS/A) points to a de-provisioned service you can claim.
+# Reference: EdOverflow/can-i-take-over-xyz. Tools: dnsReaper, subzy, nuclei -t http/takeovers/.
+
+# ══════════════════════════════════════════════════════════════════════════════
+# HOW TO FIND
+# ══════════════════════════════════════════════════════════════════════════════
+# 1) Enumerate subs (subfinder/amass/chaos) -> resolve (dnsx) -> keep ones with CNAME.
+#    subfinder -d target.com -all -silent | dnsx -cname -resp -silent
+# 2) Flag dangling ones: subzy run --targets subs.txt   /   dnsReaper file --filename subs.txt
+# 3) Confirm the fingerprint, then (if the program allows PoC) claim the resource
+#    and host a benign proof page (e.g. a text file with your H1 username).
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CLASSIC FINGERPRINTS (CNAME -> error page = claimable)
+# ══════════════════════════════════════════════════════════════════════════════
+# GitHub Pages   -> "There isn't a GitHub Pages site here."        (claim repo + CNAME)
+# AWS S3          -> "NoSuchBucket"                                 (create same-name bucket)
+# Heroku          -> "No such app" / "herokucdn.com error"         (create the app)
+# Azure           -> *.azurewebsites.net / *.cloudapp.net / *.trafficmanager.net NXDOMAIN
+# Fastly          -> "Fastly error: unknown domain"
+# Shopify         -> "Sorry, this shop is currently unavailable"
+# Zendesk         -> "Help Center Closed" / no account
+# Tumblr          -> "There's nothing here."
+# WordPress.com   -> "Do you want to register *.wordpress.com?"
+# Pantheon        -> "The gods are wise" / 404
+# Readme.io, Surge.sh, Cargo, Webflow, Helpscout, Unbounce, Bitbucket, Netlify,
+# Ghost, Intercom, Statuspage, Desk, Campaign Monitor, Teamwork, Helpjuice,
+# Wufoo, Aha!, Brightcove, Acquia, Simplebooklet, Tilda, Gitbook, Vercel.
+# -> Always re-check can-i-take-over-xyz; vendors fix/break claimability over time.
+
+# ══════════════════════════════════════════════════════════════════════════════
+# NS / ZONE TAKEOVER (higher impact — full subdomain zone)
+# ══════════════════════════════════════════════════════════════════════════════
+# A subdomain delegated (NS records) to a nameserver/zone that no longer exists on
+# the provider -> register the zone there and control ALL records under it.
+#   dig NS sub.target.com ; check if the provider lets you claim that zone.
+
+# ══════════════════════════════════════════════════════════════════════════════
+# RELATED DANGLING-RESOURCE TAKEOVERS
+# ══════════════════════════════════════════════════════════════════════════════
+# - Dangling A record -> expired cloud IP you can re-provision (EIP/floating IP reuse).
+# - CDN origin pull from a bucket you can claim.
+# - Dangling MX -> email interception for the subdomain.
+# - Expired/unclaimed SaaS (status pages, docs, support, marketing) CNAMEs.
+# - Broken-link hijacking: a page loads a <script src> / resource from an expired
+#   domain -> register it -> stored XSS on the parent page.
+
+# ══════════════════════════════════════════════════════════════════════════════
+# IMPACT (why it's worth claiming)
+# ══════════════════════════════════════════════════════════════════════════════
+# - Serve content on a trusted subdomain -> phishing, cookie theft (if cookies are
+#   scoped to .target.com), CORS-trust abuse (see cors.txt), OAuth redirect_uri
+#   at that subdomain -> account takeover.
+# - Bypass CSP that allows *.target.com.
+# - Session/CSRF-token theft via a trusted-origin page.
+
+# ══════════════════════════════════════════════════════════════════════════════
+# RESPONSIBLE PoC
+# ══════════════════════════════════════════════════════════════════════════════
+# Claim the resource, host ONLY a harmless proof (your handle + "PoC for <program>"),
+# screenshot, then release it. Do NOT collect real user traffic/cookies. Report fast —
+# these are first-come-first-served and others scan the same assets.

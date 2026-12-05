@@ -1,0 +1,65 @@
+# Business Logic Flaws
+# No signature/payload — these are abuse of intended functionality. Highest-paying,
+# least-automatable class. Map the flow, then break an assumption the dev made.
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PRICE / PAYMENT MANIPULATION
+# ══════════════════════════════════════════════════════════════════════════════
+# - Negative quantity -> negative total -> store credit.      qty=-5
+# - Decimal/precision: price=0.001, qty=1000 rounds to free.
+# - Currency swap: pay in a weaker currency the server treats 1:1.
+# - Tamper price/amount/total in the client request (server trusts it).
+# - Apply a coupon after the total is computed (TOCTOU, see race_conditions.txt).
+# - Stack/reuse single-use coupons; combine percentage + fixed discounts.
+# - Change item SKU to a cheaper one but keep the expensive one's entitlement.
+# - Skip the payment step: go straight to the "order confirmed" endpoint.
+# - Refund logic: cancel after fulfilment; refund more than paid; double refund.
+# - Loyalty/points: convert before decrement; earn on refunded orders.
+# - Free trial -> premium: flip the plan field at signup (mass assignment).
+
+# ══════════════════════════════════════════════════════════════════════════════
+# QUANTITY / LIMIT / WORKFLOW BYPASS
+# ══════════════════════════════════════════════════════════════════════════════
+# - "Max 1 per customer" beaten by race or multiple carts.
+# - Skip a required step: go to step 3's endpoint without completing step 1/2
+#   (KYC, email verification, payment, approval). Replay a later-stage request.
+# - Reorder steps (confirm before pay). Re-use a one-time token across steps.
+# - Modify a server-trusted "state" field: status=approved, stage=complete.
+# - Cancel/undo after the benefit is granted.
+
+# ══════════════════════════════════════════════════════════════════════════════
+# AUTHENTICATION / ACCOUNT LOGIC
+# ══════════════════════════════════════════════════════════════════════════════
+# - Registration with victim's email (pre-hijack); verify-email bypass.
+# - 2FA: skip the OTP step endpoint; brute (no rate limit); race; backup-code reuse;
+#   disable-2FA without re-auth; "remember device" token predictable.
+# - Password reset: token not invalidated after use / not tied to the account /
+#   predictable / leaked in response / reusable; reset another user's password.
+# - Session: not invalidated on password change / logout; concurrent sessions;
+#   "sign out everywhere" doesn't revoke tokens.
+# - Email change doesn't require current password / doesn't re-verify.
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TRUST / IDENTITY ASSUMPTIONS
+# ══════════════════════════════════════════════════════════════════════════════
+# - Referral/affiliate self-referral for bonuses.
+# - Invite/role: self-invite as admin; accept an invite into another org.
+# - "Verified" badge obtainable without meeting the requirement.
+# - Age/eligibility/geo gates enforced only client-side.
+# - Rate "once" multiple times; vote/poll stuffing; review as non-purchaser.
+
+# ══════════════════════════════════════════════════════════════════════════════
+# NUMERIC / TYPE EDGE CASES
+# ══════════════════════════════════════════════════════════════════════════════
+# Integer overflow/underflow on balance/qty; very large values; scientific notation
+# (1e10); leading zeros; +/- signs; unicode digits; null/empty where a value is
+# assumed; array where a scalar is expected ({"qty":[1,1,1]}).
+
+# ══════════════════════════════════════════════════════════════════════════════
+# METHOD
+# ══════════════════════════════════════════════════════════════════════════════
+# 1) Document the intended flow and every server assumption ("the client can't
+#    change price", "this step must precede that one", "this is once-per-user").
+# 2) Break each assumption deliberately; the server should re-check, not trust the client.
+# 3) Prove concrete impact (free/underpriced purchase, privilege/benefit gained,
+#    another user's state changed). "Could be abused" without a working run = weak.

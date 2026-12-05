@@ -1,6 +1,260 @@
 # Changelog
 
-## 5.8.0 — strict send-to-team mode: only machine-confirmed findings (2026)
+## 5.9.11 — status-line fixes + merge main (2026)
+
+- **Status line no longer bleeds/wraps.** The live spinner budgets the full visible
+  width — frame + text + the `2 Crit 8 High …` severity tally — so the tally is never
+  pushed past the terminal edge (that caused the `11 Medi 5 L` overflow). The message is
+  truncated with `…`; the tally is dropped only when the terminal is too narrow for both.
+- **AI triage shows its own label.** `run_ai_triage` now sets the `AI Triage` phase, so
+  the status stops reading the stale `Verification — re-testing findings` while triaging.
+- Added `ui._clear_status()` before printing AI-triage results and after the combined AI
+  pass, so section headers/results don't render on top of a live status line.
+- Merged `origin/main` (v5.4 "clean findings-only terminal UI", #19) into the branch and
+  resolved `CHANGELOG.md` / `bounty_recon.py` in favour of this branch (the superset),
+  clearing the PR's merge conflicts.
+- VERSION → 5.9.11.
+
+## 5.9.10 — EVERYTHING: one report only, AI over the combined result (2026)
+
+The menu's EVERYTHING flow now behaves like a single scan that happens to cover
+several hosts — you see one report and one analysis, nothing else.
+
+- **Per-host output hidden** — each host is scanned quietly (stdout captured) and its
+  raw JSON is written to a hidden `./reports/.scan_parts/` dir, never surfaced. The
+  screen shows only `▶ [i/N] scanning <host>…` → `✓ <host> — N confirmed finding(s)`.
+- **One AI pass over the COMBINED result** — AI triage + attack-plan + deep-analysis
+  run once on the merged findings (not per host), so the final report carries a single
+  stitched analysis. `combine_reports(ai=(provider, model))` drives it.
+- **Only the final combined report is produced** in the output dir
+  (`combined.md/.html/.json`); the per-host parts stay tucked away in `.scan_parts/`.
+- VERSION → 5.9.10.
+
+## 5.9.9 — quieter startup: one-line tool status + install hint (2026)
+
+- The 20-line **External tool audit** no longer prints on every run. Startup now shows
+  a single line — `🧰 Tools 20/20 ready`, or `🧰 Tools 18/20 ready — missing: … (run
+  --install-missing)` when something is absent.
+- The full per-tool list is shown only with an explicit **`--tools`** (removed the
+  auto-expand from the `--redteam` / `--full` bundles).
+- **`--install-missing`** now re-checks tools after installing, so the summary reflects
+  the post-install state in the same run.
+- `requirements.txt` documents that it installs the **Python libs only** — the CLI
+  binaries (subfinder/dalfox/nuclei/…) are Go/standalone and are installed by
+  `--install-missing` (go/pipx/brew/npm), not pip.
+- VERSION → 5.9.9.
+
+## 5.9.8 — actually RUN the real tools (dalfox/sqlmap/ghauri + gau/katana) (2026)
+
+Until now the scanner used its own Python XSS/SQLi detectors (a subset) and only
+*referenced* the tools in commands. It now **orchestrates the best-in-class tools at
+full capability** and folds their output into the report — so a `dalfox scan` you'd run
+by hand happens inside the pipeline.
+
+- **dalfox (full capability)** — `run_dalfox()` runs `dalfox pipe` with `--mining-dom
+  --deep-domxss --waf-evasion` and blind-XSS (`-b <OAST>`) when a listener is up, over
+  the whole discovered parameter surface. JSON PoCs → findings; **verified (`type:V`)
+  PoCs are confirmed**, reflected/grep are review leads.
+- **sqlmap + ghauri** — run on parameterised URLs under `--active`; a confirmed
+  injection → Critical `sqli` finding (with DBMS when sqlmap reports it).
+- **Discovery enrichment** — `enrich_urls_with_tools()` runs **gau / waybackurls /
+  katana** when installed to widen the URL set fed to injection/dalfox (not just the
+  built-in CDX fetch).
+- All of the above run in the Deep Active Injection phase (auto-on under `--redteam`),
+  each only if the tool is on PATH; the native detectors remain as fallback.
+- Report/README updated to describe orchestration (the stale `_MANUAL.md` and
+  "import-only" wording removed).
+- VERSION → 5.9.8.
+
+## 5.9.7 — menu simplified: EVERYTHING auto-combines + auto-AI (2026)
+
+Trimmed the menu per feedback: **EVERYTHING** already is the full run, so the separate
+"Full" preset and the manual "Combine reports" entry are gone, and EVERYTHING no longer
+asks about AI or merging — it just does both.
+
+- Menu presets now: **1 Passive · 2 Safe · 3 Aggressive · 4 🔥 EVERYTHING**, then
+  **5 Custom · 6 Tools audit · 0 Quit**. Default selection is EVERYTHING.
+- **EVERYTHING** (`4`): asks only for the target host(s) and output dir (+ one
+  scope-restrict confirm). It then auto-enables local-Ollama AI when present and, for
+  any number of hosts, **always produces ONE combined, AI-stitched report** — the merge
+  is automatic, filtered to exactly this run's outputs (deterministic `--out` stems),
+  so stale files in the dir are never pulled in.
+- `combine_reports(..., only=[...])` gained a stem allow-list for that scoped merge.
+- The `--combine DIR` CLI flag stays for manual/standalone merges.
+- VERSION → 5.9.7.
+
+## 5.9.6 — interactive menu (run with no args) + polished TUI (2026)
+
+Run `python3 bounty_recon.py` with **no arguments** (or `--menu` / `-i`) and you get a
+guided, good-looking menu instead of an error — presets at the top, **EVERYTHING** at
+the bottom, and a custom module picker.
+
+- **Interactive menu** (`interactive_menu`) rendered with `rich` (clean fallback when
+  rich is absent): a bordered banner panel + a numbered preset table.
+  - **1 Passive · 2 Safe · 3 Aggressive · 4 Full** — the scan profiles.
+  - **5 🔥 EVERYTHING** — `--redteam --confirmed-only --html --json` + local-Ollama AI,
+    optionally host-restricted. Enter **comma-separated hosts** and it scans each, then
+    auto-`--combine`s them into ONE report.
+  - **6 Custom…** — toggle individual modules by number (+ optional `--active`).
+  - **7 Combine reports** — merge a directory of JSON into one report.
+  - **8 Tools audit** — check installed external tools.
+- Shared prompts (output dir, AI on/off with auto-detected Ollama model, HTML,
+  confirmed-only, host-restrict) build the exact CLI flags under the hood — the menu is
+  a front-end to the same engine, nothing bypasses it.
+- Auto-launches only on a TTY with no args; non-interactive/CI use is unchanged.
+- VERSION → 5.9.6.
+
+## 5.9.5 — one combined report, OOB command-injection battery, redteam goes active (2026)
+
+Makes a `--redteam` run produce **one clean, confirmed-only report across every host**,
+runs the old manual playbook automatically, and adds a full command-injection bypass
+battery that proves RCE out-of-band (zero-FP).
+
+- **`--combine DIR`** — merge every `*.json` report in a directory into ONE combined
+  `.md/.html/.json`: per-host findings are tagged `[host]` and de-duplicated, recon
+  lists unioned, per-host AI analyses concatenated. Run the per-host scans with
+  `--confirmed-only`, then `--combine ./reports` → a single zero-FP report.
+- **OOB command-injection battery** — `deep_cmdi_param` now fires ~29 bypass variants
+  per parameter (separators, `$IFS`/tab, brace-expansion, backticks, `$()`, newline,
+  quote-break, DNS-only `nslookup`/`host`, Windows `powershell`), each carrying a
+  unique OAST token. A callback to our interactsh listener = **CONFIRMED RCE**; no
+  callback = dropped. New reference: [`Payloads/command_injection.txt`](./Payloads/command_injection.txt).
+- **Generic OOB confirmation** — any finding with an `oob_token` (SSRF / RCE / XXE) is
+  confirmed uniformly by a real callback; blind-only with no callback is rejected.
+- **`--redteam` now enables `--active`** — time-based + the OOB cmdi battery actually
+  fire (that's the point of a red-team run). Still never sends blind writes.
+- **No more separate `_MANUAL.md`** — its techniques (IDOR/BOLA, broken-auth, 401/403
+  bypass, SSRF, SSTI, SQLi, cmdi) now run automatically; only the genuinely
+  credential-dependent checks (cross-account IDOR, mass-assignment writes, MFA/rate-limit)
+  are appended to the single report as a short by-hand section.
+- VERSION → 5.9.5.
+
+## 5.9.4 — API "test-by-hand" list is now auto-tested (safe) + n8n probe (2026)
+
+Turns the **"Manual attack surface — test these by hand"** block into automated,
+**read-only** checks, grounded in current API-hacking writeups (OWASP API Top-10,
+PortSwigger, HackTricks 401/403 bypasses, Unit42 BOLA automation). The hard safety
+rule is unchanged: the scanner **never fires a blind PUT/POST/PATCH/DELETE** — writes
+(mass-assignment) stay manual with a ready curl.
+
+- **New `api_deep_probe()`** (runs inside `--api-exploit`, auto-on under `--redteam`):
+  - **Broken auth** — replays each 401/403 endpoint with a *forged* bearer token; a
+    200 + sensitive JSON ⇒ **CONFIRMED** (`category=broken-auth`), token not verified.
+  - **401/403 authorization bypass** — ~22 read-only variants per blocked endpoint:
+    path normalisation (trailing/double slash, `/..;/`, `%2e`, path params, case,
+    `.json`) and trust headers (`X-Original-URL`, `X-Rewrite-URL`, `X-Forwarded-For/Host`,
+    `X-Custom-IP-Authorization`, …). A variant that returns sensitive data ⇒ **CONFIRMED**
+    (`category=authz-bypass`).
+  - **BOLA / object enumeration** — on id-bearing endpoints, GETs neighbouring numeric
+    IDs (bounded ±3); distinct valid objects ⇒ **IDOR CONFIRMED**. UUID-keyed objects
+    are flagged as a manual 2-account check.
+  - **Mass-assignment lead** — privileged fields (`role`, `is_admin`, `balance`, …) on a
+    writable object ⇒ **manual** lead with a safe PATCH template (never executed).
+- **New `n8n_probe()`** — fingerprints n8n, reads historically pre-auth `/rest/*`
+  endpoints (`/rest/settings`, `/metrics`, …), and maps the live `versionCli` to
+  published advisories (CVE-2026-21858 / -65014 / -54307 / -56348) as verify-first leads.
+- All new checks are **GET/HEAD/OPTIONS only**. Under `--confirmed-only` only the
+  machine-confirmed ones survive (broken-auth, authz-bypass, unauth BOLA, settings-leak);
+  manual leads (mass-assignment, UUID-IDOR, version→CVE) show without the flag.
+- New finding categories mapped to MITRE/OWASP/WSTG; `--api-exploit` help updated.
+- VERSION → 5.9.4.
+
+## 5.9.3 — TOOLS.md: full merge of four community awesome-lists (2026)
+
+Pulled **everything** from the most-referenced community tool collections into the
+catalog so `TOOLS.md` is now a single breadth reference, with `bounty_recon.py`
+positioned as the pipeline that chains a useful slice of it.
+
+- **New `TOOLS.md` appendix — "Full merge from the community awesome-lists"**: 275+
+  additional tools, de-duplicated against the curated phases (0–21) and re-grouped
+  by phase (recon → exploitation → misc), each with a one-line description.
+- **Sources merged:**
+  - `vavkamil/awesome-bugbounty-tools`
+  - `0xKayala/BugBountyTools`
+  - `nahamsec/Resources-for-Beginner-Bug-Bounty-Hunters` (`assets/tools.md`)
+  - `0xmaximus/Galaxy-Bugbounty-Checklist` (checklist/payload repo — noted as a
+    reference alongside `Checklist/` and `Payloads/`; no standalone tool list)
+- Old/renamed paths of tools already listed (e.g. `dxa4481/trufflehog`,
+  `zricethezav/gitleaks`, `owasp/amass`) and already-covered proxies (Burp, Caido,
+  ZAP, Nmap) were suppressed so the merge adds net-new entries only.
+- `bounty_recon.py` is called out at the top of the appendix as "our own tool in
+  this stack"; catalog total updated to **475+** across `README.md` / `ARSENAL.md`.
+- Docs-only; VERSION → 5.9.3.
+
+## 5.9.2 — API endpoint auto-exploit + 2-account IDOR auto-diff (2026)
+
+Automates the access-control work the scanner used to leave as a "test these by
+hand" list — **safely**: GET/OPTIONS only, confirm-first, and it **never fires a
+blind PUT/POST/DELETE** at a live endpoint (that could destroy real data).
+
+- **`--api-exploit`** (auto-on under `--redteam`) — for every discovered `/api/`
+  endpoint:
+  - **Missing authorization** — GET with *no* credentials; if it returns a 200
+    JSON body containing sensitive keys (email/token/credential/PII/…) and isn't a
+    login wall, it's reported **High, ✓ CONFIRMED** (`category=missing-authz`).
+  - **Advertised write methods** — `OPTIONS` Allow header exposing PUT/DELETE/PATCH
+    is a **Low review lead** (`category=api-surface`). The scanner does **not**
+    execute the write — it tells you to test it with your own account.
+- **`--auth-a` / `--auth-b`** — supply two accounts' auth headers (e.g.
+  `--auth-a 'Cookie: session=…'`) to enable a **GET-only, Autorize-style IDOR/BOLA
+  auto-diff**: fetches each endpoint unauthenticated, as A, and as B, and flags
+  (a) data served without authentication (CONFIRMED) and (b) a user-scoped endpoint
+  returning the **same** private body to A and B (`category=idor`, review — confirm
+  it's A's data reaching B). Mass-assignment stays manual (it needs writes).
+- **Bug fix:** relative API endpoints (e.g. `/api/features?x=1`) were being turned
+  into the bogus host `https://api/features` for SSRF/injection probes — now
+  resolved against the real target origin.
+- VERSION → 5.9.2.
+
+## 5.9.1 — CVE-feed leads are now auto-tested with nuclei (2026)
+
+Addressed the complaint that a `--cve-feed` run prints a wall of **unverified**
+"possible match for tech X" CVEs (e.g. 14 `tailwind`/`cloudflare` NVD keyword
+matches) that all end up as noise — the operator still had to prove each by hand.
+
+- **Auto-confirmation.** During verification, every `cve-feed` lead's CVE id is
+  now collected and **actually run against the live target with its own nuclei
+  template** (`confirm_cves_with_nuclei` → one batched `nuclei -id CVE-…,CVE-…`).
+  - Template **fires** → the finding is **✓ CONFIRMED** (`method=nuclei`) — a real,
+    reportable hit.
+  - Template **doesn't fire / doesn't exist** → **dropped as noise**
+    (`method=nuclei-miss`) — "not present / not this version", so it never
+    pollutes a `--confirmed-only` report.
+  - nuclei absent → falls back to the old `speculative` label (unchanged).
+- Net effect: with **`--confirmed-only`** you now see *only* CVEs the scanner
+  proved are live on the target — a lead that does nothing is tested and removed,
+  not shown. No scanner module emits new traffic beyond the targeted nuclei re-test.
+- VERSION → 5.9.1.
+
+## 5.9.0 — payload library + writeups expansion (2026)
+
+Big additive expansion of the *reference* side of the repo (no scanner behavior
+changes). Everything stays authorized-use-only, OOB-confirm-first, and public
+community knowledge — grounded in PortSwigger Research, OWASP, HackTricks,
+PayloadsAllTheThings and disclosed reports.
+
+- **`Payloads/` grew from 7 to 27 vuln classes.** New dedicated, copy-paste payload
+  files with detection → exploitation → confirmation discipline:
+  - Injection: `nosqli`, `ldap_injection`, `xpath_injection`, `ssi_esi`, `crlf`, `email_injection`
+  - Request/parse: `xxe` (consolidated), `request_smuggling`, `host_header`, `web_cache`, `file_upload`, `deserialization`
+  - Access/auth: `idor_bola`, `mass_assignment`, `jwt`, `oauth_saml`, `csrf`, `cors`, `race_conditions`
+  - Client-side: `prototype_pollution`, `clickjacking`
+  - API/modern: `api_testing`, `graphql`, `websocket`, `open_redirect`
+  - Modern surface & supply chain (2023-2026): `llm_ai` (prompt injection /
+    agent-tool abuse / AI-output XSS), `client_side` (DOM XSS sinks / postMessage /
+    DOM clobbering / CSS injection / CSPT), `business_logic`, `subdomain_takeover`,
+    `dependency_confusion`. Existing `xss`/`sqli` also gained 2020-2026 sections
+    (mXSS, markdown sinks; JSON-SQLi, OOB exfil, stacked-query RCE).
+  - New **`Payloads/INDEX.md`** maps every file by class + impact. (37 payload files total.)
+- **New `writeups/` library** — the *why* behind the payloads:
+  - `technique-radar-2015-2026.md` — year-by-year history of the community's #1
+    web hacking technique, the dominant theme each year, the landmark CVEs, and the
+    hunt-today takeaway (verified against PortSwigger's Top 10 archive).
+  - Per-class deep dives: `recon-playbook`, `xss`, `ssrf`, `sqli`, `access-control`,
+    `auth-jwt-oauth-saml`, `request-smuggling-desync`, `deserialization-rce`, `api-graphql`.
+- README structure + index updated to reference the new library.
+
+
 
 - **`--confirmed-only`** — zero-FP send-to-team view: reports ONLY findings the
   scanner machine-confirmed (SSRF with an OOB callback to our listener, a 403/ACL

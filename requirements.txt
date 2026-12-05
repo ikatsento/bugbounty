@@ -1,3 +1,14 @@
+# This file installs the PYTHON libraries only.
+#
+# The external CLI tools shown at startup (subfinder, dalfox, nuclei, sqlmap,
+# ghauri, httpx, katana, gau, ffuf, interactsh-client, …) are Go / standalone
+# binaries, NOT pip packages — `pip install -r requirements.txt` cannot install
+# them. The scanner installs those itself:
+#
+#     python3 bounty_recon.py -t <target> --install-missing      # go / pipx / brew / npm
+#
+# (or run --tools to see the exact per-tool install command for anything missing).
+
 # ── Core (strongly recommended) ──────────────────────────────────────────────
 httpx[http2]>=0.27
 dnspython>=2.6
