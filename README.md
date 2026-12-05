@@ -47,6 +47,77 @@ python3 bounty_recon.py -t target.com --profile safe --ai-triage --ai-plan
 Everything is now **one file** — `bounty_recon.py`. The old `claude_hunter.py`
 and `artemis_triage.py` have been merged into it (`--ai-triage` / `--ai-plan`).
 
+### Auto-install tools + verify findings (v5.6)
+
+**Set itself up** — install any missing external CLI, then scan:
+```bash
+python3 bounty_recon.py -t target.com --tools --install-missing --redteam
+```
+It uses each tool's own `go install` / `pipx` / `brew` / `npm` command, fetches
+`gf` patterns, and (always) adds `~/go/bin` to PATH so Go tools are found even if
+you never exported it.
+
+**Only report what's real** — `--verify` re-tests every finding and sorts it into
+three tiers; `--verified-only` keeps the reportable ones and drops the noise:
+
+| Tier | Meaning | Kept by `--verified-only`? |
+|------|---------|----------------------------|
+| **✓ CONFIRMED** | machine-proved (live `.git`/`.env`/secret, confirmed injection) | yes |
+| **⚠ NEEDS REVIEW** | genuine lead — confirm by hand / on your OAST listener, then report (OOB SSRF, 403/ACL bypass, CVE fingerprint) | yes |
+| **✗ noise** | info / hardening / speculative (missing headers, private buckets, tech-name-only CVE matches) | no |
+
+**Send-to-team mode — `--confirmed-only`:** report *only* what the scanner
+machine-confirmed (zero false positives, nothing left to prove by hand). No
+result means no result.
+```bash
+# --redteam owns its own interactsh listener — no separate interactsh-client,
+# no --ssrf-callback needed. It auto-confirms blind SSRF and drops 403-bypass FPs.
+python3 bounty_recon.py -t target.com --redteam --active --confirmed-only --out-dir ./reports
+# looser view (confirmed + genuine leads to review):  use --verified-only instead
+```
+How confirmation actually works:
+- **Exposed/grabbed resources** (`.git`, `.env`, actuator, leaked secrets) are
+  **re-fetched and content-proved** — a login redirect, 401/403, soft-404 or
+  placeholder value drops them to noise.
+- **Blind SSRF** (`--oob-confirm`, auto under `--redteam`) — the scanner runs a
+  managed `interactsh` listener, fires tokenised callbacks, then checks its own
+  log: a hit → **✓ CONFIRMED**, no hit → noise.
+- **403/ACL bypass** — the `403→3xx` candidate is *followed*; if it lands on
+  another 403/404/login it's dropped as noise (edge path-normalisation FP), only
+  a real 200 with content is kept.
+
+The verdict lands in the terminal *and* the JSON/MD/HTML reports. `--redteam`
+enables `--verify` for you.
+
+### Clean, findings-only output (v5.4)
+
+By default the terminal stays quiet and reads like `dalfox` / `xssrush`: a banner,
+a single live spinner status line showing the current phase + a running
+severity tally, and **only the findings** streaming in as they are discovered —
+no 30-step wall of progress text.
+
+```
+    ____                  __        ____
+   / __ )____  __  ______  / /___  __ / __ \___  _________  ____
+  / __  / __ \/ / / / __ \/ __/ / / // /_/ / _ \/ ___/ __ \/ __ \
+ / /_/ / /_/ / /_/ / / / / /_/ /_/ // _, _/  __/ /__/ /_/ / / / /
+/_____/\____/\__,_/_/ /_/\__/\__, //_/ |_|\___/\___/\____/_/ /_/
+                            /____/
+  v5.4.0   recon · scan · AI-triage — for authorised targets only
+
+  🔴 Critical  SQL injection (error-based)        https://t.com/item?id=1
+  🟠 High      CORS reflects arbitrary origin      https://api.t.com/
+  🟡 Medium    Missing security headers (9)        https://t.com
+```
+
+- The spinner / status line goes to **stderr**; findings go to **stdout**, so
+  `... | tee hits.txt` or piping stays clean (status auto-hides when not a TTY).
+- Add **`-v` / `--verbose`** to see the full step-by-step log (every phase, every
+  host) like previous versions.
+- The end-of-run **detailed report view** (sorted by severity, with the `↳ verify:`
+  and `🗺` framework lines) always prints, followed by the severity chart and the
+  written report paths.
+
 `--html` now writes an **interactive dashboard** (v4.1): severity donut, stat tiles,
 live text/severity filtering, collapsible findings with copy-to-clipboard, and
 foldable recon sections (subdomains, live hosts, tech, params, WAF, AI plan). It's

@@ -1,5 +1,135 @@
 # Changelog
 
+## 5.8.0 — strict send-to-team mode: only machine-confirmed findings (2026)
+
+- **`--confirmed-only`** — zero-FP send-to-team view: reports ONLY findings the
+  scanner machine-confirmed (SSRF with an OOB callback to our listener, a 403/ACL
+  bypass that actually serves protected content, a live secret, …). Nothing is
+  left as "needs manual proof"; no result means no result.
+- **403/ACL bypass confirmation now compares to the site root** — a flip that
+  returns 200 but whose body matches the homepage is dropped as an SPA/edge
+  catch-all (kills the Next.js "everything is 200" false positive); only content
+  genuinely distinct from the root is **confirmed** as a real bypass.
+- `--verified-only` still exists for the looser confirmed + needs-review view.
+
+## 5.7.1 — working manual playbook + useful empty-result screen (2026)
+
+- **Manual playbook commands now actually run when pasted.** Section 0 gained a
+  one-time setup block (`export PATH=$PATH:$HOME/go/bin` so go tools resolve, and
+  an auto-download of the SecLists `common.txt` wordlist that `ffuf`/`feroxbuster`
+  need). Fixed the `amass` one-liner (`amass enum … -o` is invalid on v5 — now
+  `amass enum -passive -d … | tee`).
+- **"NO FINDINGS" is no longer a dead end.** When a `--verified-only` run confirms
+  nothing, it explains why (nothing passed active verification — no FPs for the
+  team), points to `--verify` to see the dropped candidates, and **lists the
+  discovered `/api/*` endpoints as the manual attack surface** (IDOR/BOLA/broken
+  auth — the real bugs that need valid creds), pointing at the `_MANUAL.md` playbook.
+
+## 5.7.0 — the scanner confirms the leads itself (SSRF OOB + 403-bypass) (2026)
+
+So the output is proven findings you can send, not "needs manual proof".
+
+- **Blind SSRF auto-confirmation.** New managed interactsh listener (`OOBListener`):
+  the scanner owns the OAST domain, injects tokenised callbacks
+  (`token.<oast-domain>` so DNS *and* HTTP interactions correlate), then polls the
+  interaction log at verification time. A callback for a finding's token →
+  **✓ CONFIRMED**; no callback to our own listener → **noise** (not exploitable).
+  Enabled by `--oob-confirm`, and automatically under `--redteam` when
+  `interactsh-client` is installed — you no longer run interactsh separately or
+  pass `--ssrf-callback`.
+- **403/ACL-bypass auto-confirmation.** A `403→3xx` "bypass candidate" is now
+  *followed*: if it lands back on 401/403/404 or a login page it is dropped as
+  **noise** (just Cloudflare/edge path normalisation — the usual false positive);
+  only a flip that actually reaches real 200 content is kept to review/confirm.
+- Result: on a Cloudflare-fronted target the `..git/`, `.env.bak%2f`, … 403→307
+  noise now disappears instead of filling the report.
+
+## 5.6.1 — verification is now 3-tier (don't drop real leads) (2026)
+
+Fixed `--verified-only` nuking everything on a live target: an OOB SSRF and
+403/ACL-bypass candidates were marked unverified and hidden, leaving "NO
+FINDINGS" even though they're exactly what you report after a manual/OAST check.
+
+- Verification now returns three states instead of pass/fail:
+  **✓ CONFIRMED** (machine-proved — report now), **⚠ NEEDS REVIEW** (a genuine
+  lead to confirm by hand / on your OAST listener, then report), and
+  **✗ noise** (info / hardening / speculative — e.g. missing-header findings,
+  private buckets, tech-name-only CVE-feed matches).
+- `--verified-only` now keeps **confirmed + needs-review** and drops only the
+  noise. OOB SSRF → "check your listener"; access-bypass/CVE-fingerprint →
+  needs-review; `cve-feed` speculative matches → noise.
+- Run summary now reads `N confirmed, N to review, N noise`.
+
+## 5.6.0 — auto-install tools + active finding verification (2026)
+
+Two capabilities: the tool can set itself up, and it can prove a finding is real
+before you ever see it. *Untested = unused.*
+
+Added / changed
+- **`--install-missing`** — auto-installs any external CLI the audit reports
+  missing, using each tool's recorded `go install` / `pipx` / `brew` / `npm`
+  command (falls back `pipx`→`pip --user`; fetches `gf` pattern files). Skips a
+  tool whose package manager isn't present and tells you.
+- **PATH auto-fix (always on)** — Go's bin dir (`$GOPATH/bin` or `~/go/bin`) is
+  prepended to the process PATH at startup, so tools installed there are found
+  immediately. Fixes the recurring "tool shows missing but is installed".
+- **`--verify`** — after detection, every finding is actively re-tested and
+  tagged **✓ VERIFIED** / **○ unverified** with the method + reason:
+  - exposed/grabbed resources (`.git`, `.env`, actuator, secrets, CVE pages) are
+    **re-fetched and content-proved** — a login redirect, 401/403, soft-404 or
+    placeholder value marks it unverified, not reportable;
+  - self-confirming injection detectors (SQLi/LFI/SSRF/LDAP/XPath/CRLF/…) carry
+    their detection-time confirmation through;
+  - everything else defers to the exploitation verdict.
+- **`--verified-only`** — report ONLY what verification confirmed (implies
+  `--verify`); hidden count is shown. The verdict is also written to the JSON/MD/
+  HTML reports.
+- `--redteam` now turns on `--verify` automatically.
+
+## 5.5.0 — LDAP + XPath injection, faster subdomain enum (2026)
+
+Closed the two injection-class gaps surfaced by cross-checking the scanner
+against xalgord's *Massive Web-App Pentest Notes* methodology, and fixed a
+real-world subdomain-enum stall.
+
+Added / changed
+- **LDAP injection (`deep_ldap_param`)** — error-based: an unescaped LDAP filter
+  metacharacter raises a JNDI/LDAP error that a benign value does not. Low-FP,
+  self-confirming. Runs under `--deep`.
+- **XPath / XML injection (`deep_xpath_param`)** — error-based with the same
+  balance-to-confirm logic as the SQLi error path. Runs under `--deep`.
+- **Subdomain enumeration is now concurrent** — all passive sources run in
+  parallel threads (each isolated with its own timeout + a global safety net),
+  so a slow/hanging crt.sh can no longer stall the whole phase. `subfinder` and
+  `amass` (passive) are now actually used when present on PATH.
+- **`Checklist/learning_methodology.md`** — a credited 13-phase methodology +
+  injection/OWASP coverage matrix distilled from the xalgord notes.
+
+## 5.4.0 — clean findings-only terminal UI (dalfox/xssrush style) (2026)
+
+Made the tool *look* like a tool you'd share. The terminal no longer dumps a
+30-step wall of progress text; by default it shows only what matters.
+
+Added / changed
+- **Findings-only output by default.** A new output controller (`_UI`) suppresses
+  all per-phase/per-host progress chatter and instead draws a single **live
+  spinner status line** (on stderr) with the current phase and a running
+  severity tally. **Findings stream to stdout live** as they are discovered,
+  dalfox/xssrush-style, via a `LiveFindings` list that hooks every append/extend —
+  no module code had to change.
+- **ASCII banner** (`print_banner`) with version, target, profile, enabled
+  modules, and the authorised-targets warning.
+- **`-v` / `--verbose`** restores the full step-by-step log (every phase, every
+  host) for debugging, exactly like previous versions.
+- **Clean piping.** Status line is on stderr and auto-hides when stderr is not a
+  TTY, so `| tee` / `> file` capture only the findings. Findings are de-duplicated
+  in the live stream.
+- The end-of-run **detailed report view** (severity-sorted, with `↳ verify:` and
+  `🗺` framework lines), the severity chart, the summary and the report paths are
+  always shown regardless of quiet/verbose. Colour-coded severity throughout.
+
+No scanning logic changed — this release is purely presentation.
+
 ## 5.3.0 — deep coverage: every subdomain, every folder, exposed creds (2026)
 
 Addressed the core complaint that the scanner wasn't checking the whole site
