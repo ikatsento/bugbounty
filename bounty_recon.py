@@ -4311,7 +4311,7 @@ def check_cve_fingerprints(base_url: str) -> list:
             # 1b) reject 3xx redirects: a product page is a 200 (or a 401/403
             #     login), never a redirect. A 308/301 to add a trailing slash puts
             #     the requested path in the Location header, which otherwise makes
-            #     '/moveit/' 'match' MOVEit. (Fixed the v4.8 cody.fluttercee FP.)
+            #     '/moveit/' 'match' MOVEit. (Fixed the v4.8 path-echo FP.)
             if 300 <= status < 400:
                 continue
 
