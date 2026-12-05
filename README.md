@@ -184,7 +184,7 @@ unauthenticated, no-browser design:
 bugbounty/
 ├── bounty_recon.py          ← the whole tool (recon + scan + AI triage + report)
 ├── ARSENAL.md               ← payloads, oneliners, WAF bypass, technique radar, submission rules
-├── TOOLS.md                 ← ~400-tool catalog by phase + one-shot install
+├── TOOLS.md                 ← 475+ tool catalog (curated phases + full awesome-list merge)
 ├── METHODOLOGY.md           ← MITRE ATT&CK / OWASP Top-10 / WSTG framework mapping
 ├── requirements.txt
 ├── Payloads/                ← payload library (37 files — see Payloads/INDEX.md)
@@ -319,7 +319,7 @@ go install -v github.com/ffuf/ffuf/v2@latest
 Pair with Burp Suite / Caido for manual testing and `interactsh-client` for OOB.
 
 For the **full stack** (ProjectDiscovery + tomnomnom + per-class exploit tools,
-~400 tools by category) and a one-shot installer, see **[`TOOLS.md`](./TOOLS.md)**.
+475+ tools by category, incl. a full merge of the community awesome-lists) and a one-shot installer, see **[`TOOLS.md`](./TOOLS.md)**.
 For payloads, modern oneliners and the technique radar, see **[`ARSENAL.md`](./ARSENAL.md)**.
 For the **37-file payload library** by vuln type, see **[`Payloads/INDEX.md`](./Payloads/INDEX.md)**.
 For **history + per-class deep-dive writeups** (2015–2026 technique radar, recon,

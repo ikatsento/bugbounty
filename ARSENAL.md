@@ -46,7 +46,7 @@ the top hunters actually use:
 - Intigriti **Bug Bytes** newsletter · tldrsec.com · hackerone.com/disclosed
 - Godfather Orwa, Jhaddix, Stök, InsiderPhD, LiveOverflow (YouTube)
 
-**Tool catalog:** the full, categorized, de-duplicated list of ~400 tools lives in
+**Tool catalog:** the full, categorized, de-duplicated list of 475+ tools lives in
 [`TOOLS.md`](./TOOLS.md). Below is only the *proven-pipeline* subset.
 
 ---

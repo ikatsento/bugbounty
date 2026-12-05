@@ -1,5 +1,82 @@
 # Changelog
 
+## 5.9.5 — one combined report, OOB command-injection battery, redteam goes active (2026)
+
+Makes a `--redteam` run produce **one clean, confirmed-only report across every host**,
+runs the old manual playbook automatically, and adds a full command-injection bypass
+battery that proves RCE out-of-band (zero-FP).
+
+- **`--combine DIR`** — merge every `*.json` report in a directory into ONE combined
+  `.md/.html/.json`: per-host findings are tagged `[host]` and de-duplicated, recon
+  lists unioned, per-host AI analyses concatenated. Run the per-host scans with
+  `--confirmed-only`, then `--combine ./reports` → a single zero-FP report.
+- **OOB command-injection battery** — `deep_cmdi_param` now fires ~29 bypass variants
+  per parameter (separators, `$IFS`/tab, brace-expansion, backticks, `$()`, newline,
+  quote-break, DNS-only `nslookup`/`host`, Windows `powershell`), each carrying a
+  unique OAST token. A callback to our interactsh listener = **CONFIRMED RCE**; no
+  callback = dropped. New reference: [`Payloads/command_injection.txt`](./Payloads/command_injection.txt).
+- **Generic OOB confirmation** — any finding with an `oob_token` (SSRF / RCE / XXE) is
+  confirmed uniformly by a real callback; blind-only with no callback is rejected.
+- **`--redteam` now enables `--active`** — time-based + the OOB cmdi battery actually
+  fire (that's the point of a red-team run). Still never sends blind writes.
+- **No more separate `_MANUAL.md`** — its techniques (IDOR/BOLA, broken-auth, 401/403
+  bypass, SSRF, SSTI, SQLi, cmdi) now run automatically; only the genuinely
+  credential-dependent checks (cross-account IDOR, mass-assignment writes, MFA/rate-limit)
+  are appended to the single report as a short by-hand section.
+- VERSION → 5.9.5.
+
+## 5.9.4 — API "test-by-hand" list is now auto-tested (safe) + n8n probe (2026)
+
+Turns the **"Manual attack surface — test these by hand"** block into automated,
+**read-only** checks, grounded in current API-hacking writeups (OWASP API Top-10,
+PortSwigger, HackTricks 401/403 bypasses, Unit42 BOLA automation). The hard safety
+rule is unchanged: the scanner **never fires a blind PUT/POST/PATCH/DELETE** — writes
+(mass-assignment) stay manual with a ready curl.
+
+- **New `api_deep_probe()`** (runs inside `--api-exploit`, auto-on under `--redteam`):
+  - **Broken auth** — replays each 401/403 endpoint with a *forged* bearer token; a
+    200 + sensitive JSON ⇒ **CONFIRMED** (`category=broken-auth`), token not verified.
+  - **401/403 authorization bypass** — ~22 read-only variants per blocked endpoint:
+    path normalisation (trailing/double slash, `/..;/`, `%2e`, path params, case,
+    `.json`) and trust headers (`X-Original-URL`, `X-Rewrite-URL`, `X-Forwarded-For/Host`,
+    `X-Custom-IP-Authorization`, …). A variant that returns sensitive data ⇒ **CONFIRMED**
+    (`category=authz-bypass`).
+  - **BOLA / object enumeration** — on id-bearing endpoints, GETs neighbouring numeric
+    IDs (bounded ±3); distinct valid objects ⇒ **IDOR CONFIRMED**. UUID-keyed objects
+    are flagged as a manual 2-account check.
+  - **Mass-assignment lead** — privileged fields (`role`, `is_admin`, `balance`, …) on a
+    writable object ⇒ **manual** lead with a safe PATCH template (never executed).
+- **New `n8n_probe()`** — fingerprints n8n, reads historically pre-auth `/rest/*`
+  endpoints (`/rest/settings`, `/metrics`, …), and maps the live `versionCli` to
+  published advisories (CVE-2026-21858 / -65014 / -54307 / -56348) as verify-first leads.
+- All new checks are **GET/HEAD/OPTIONS only**. Under `--confirmed-only` only the
+  machine-confirmed ones survive (broken-auth, authz-bypass, unauth BOLA, settings-leak);
+  manual leads (mass-assignment, UUID-IDOR, version→CVE) show without the flag.
+- New finding categories mapped to MITRE/OWASP/WSTG; `--api-exploit` help updated.
+- VERSION → 5.9.4.
+
+## 5.9.3 — TOOLS.md: full merge of four community awesome-lists (2026)
+
+Pulled **everything** from the most-referenced community tool collections into the
+catalog so `TOOLS.md` is now a single breadth reference, with `bounty_recon.py`
+positioned as the pipeline that chains a useful slice of it.
+
+- **New `TOOLS.md` appendix — "Full merge from the community awesome-lists"**: 275+
+  additional tools, de-duplicated against the curated phases (0–21) and re-grouped
+  by phase (recon → exploitation → misc), each with a one-line description.
+- **Sources merged:**
+  - `vavkamil/awesome-bugbounty-tools`
+  - `0xKayala/BugBountyTools`
+  - `nahamsec/Resources-for-Beginner-Bug-Bounty-Hunters` (`assets/tools.md`)
+  - `0xmaximus/Galaxy-Bugbounty-Checklist` (checklist/payload repo — noted as a
+    reference alongside `Checklist/` and `Payloads/`; no standalone tool list)
+- Old/renamed paths of tools already listed (e.g. `dxa4481/trufflehog`,
+  `zricethezav/gitleaks`, `owasp/amass`) and already-covered proxies (Burp, Caido,
+  ZAP, Nmap) were suppressed so the merge adds net-new entries only.
+- `bounty_recon.py` is called out at the top of the appendix as "our own tool in
+  this stack"; catalog total updated to **475+** across `README.md` / `ARSENAL.md`.
+- Docs-only; VERSION → 5.9.3.
+
 ## 5.9.2 — API endpoint auto-exploit + 2-account IDOR auto-diff (2026)
 
 Automates the access-control work the scanner used to leave as a "test these by
