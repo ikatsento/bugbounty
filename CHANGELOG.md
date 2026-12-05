@@ -1,5 +1,26 @@
 # Changelog
 
+## 5.9.6 — interactive menu (run with no args) + polished TUI (2026)
+
+Run `python3 bounty_recon.py` with **no arguments** (or `--menu` / `-i`) and you get a
+guided, good-looking menu instead of an error — presets at the top, **EVERYTHING** at
+the bottom, and a custom module picker.
+
+- **Interactive menu** (`interactive_menu`) rendered with `rich` (clean fallback when
+  rich is absent): a bordered banner panel + a numbered preset table.
+  - **1 Passive · 2 Safe · 3 Aggressive · 4 Full** — the scan profiles.
+  - **5 🔥 EVERYTHING** — `--redteam --confirmed-only --html --json` + local-Ollama AI,
+    optionally host-restricted. Enter **comma-separated hosts** and it scans each, then
+    auto-`--combine`s them into ONE report.
+  - **6 Custom…** — toggle individual modules by number (+ optional `--active`).
+  - **7 Combine reports** — merge a directory of JSON into one report.
+  - **8 Tools audit** — check installed external tools.
+- Shared prompts (output dir, AI on/off with auto-detected Ollama model, HTML,
+  confirmed-only, host-restrict) build the exact CLI flags under the hood — the menu is
+  a front-end to the same engine, nothing bypasses it.
+- Auto-launches only on a TTY with no args; non-interactive/CI use is unchanged.
+- VERSION → 5.9.6.
+
 ## 5.9.5 — one combined report, OOB command-injection battery, redteam goes active (2026)
 
 Makes a `--redteam` run produce **one clean, confirmed-only report across every host**,

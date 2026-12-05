@@ -27,6 +27,9 @@
 pip install -r requirements.txt
 # (optional) browser crawl:  playwright install chromium
 
+# 🆕 Interactive menu — just run it with no arguments (presets + "EVERYTHING")
+python3 bounty_recon.py            # or: python3 bounty_recon.py --menu
+
 # Read-only recon (safe default)
 python3 bounty_recon.py -t target.com --profile passive --out-dir ./reports
 
