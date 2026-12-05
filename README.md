@@ -187,9 +187,23 @@ bugbounty/
 ├── TOOLS.md                 ← ~400-tool catalog by phase + one-shot install
 ├── METHODOLOGY.md           ← MITRE ATT&CK / OWASP Top-10 / WSTG framework mapping
 ├── requirements.txt
-├── Payloads/                ← payload library
-│   ├── xss.txt   ssti.txt   sqli.txt   ssrf.txt
-│   ├── lfi.txt   cmd_injection.txt      waf_bypass.txt
+├── Payloads/                ← payload library (37 files — see Payloads/INDEX.md)
+│   ├── INDEX.md             ← full map of payload files by vuln class
+│   ├── injection:   sqli · nosqli · cmd_injection · ssti · ldap_injection
+│   │                xpath_injection · ssi_esi · crlf · email_injection
+│   ├── client-side: xss · client_side · prototype_pollution · clickjacking
+│   ├── request/parse: ssrf · xxe · request_smuggling · host_header
+│   │                  web_cache · lfi · file_upload · deserialization
+│   ├── access/auth: idor_bola · mass_assignment · jwt · oauth_saml · csrf · cors · race_conditions
+│   ├── api/modern:  api_testing · graphql · websocket · open_redirect
+│   ├── 2023-26:     llm_ai · business_logic · subdomain_takeover · dependency_confusion
+│   └── evasion:     waf_bypass
+├── writeups/                ← NEW: history + per-class deep dives
+│   ├── README.md                       ← index
+│   ├── technique-radar-2015-2026.md    ← year-by-year #1 techniques, themes, CVEs
+│   ├── recon-playbook.md   xss-deep-dive.md   ssrf-deep-dive.md
+│   ├── sqli-deep-dive.md   access-control.md  auth-jwt-oauth-saml.md
+│   ├── request-smuggling-desync.md  deserialization-rce.md  api-graphql.md
 ├── xxe/
 │   ├── basic.xml  svg_xxe.svg  docx_xxe.py
 ├── Checklist/
@@ -305,6 +319,9 @@ Pair with Burp Suite / Caido for manual testing and `interactsh-client` for OOB.
 For the **full stack** (ProjectDiscovery + tomnomnom + per-class exploit tools,
 ~400 tools by category) and a one-shot installer, see **[`TOOLS.md`](./TOOLS.md)**.
 For payloads, modern oneliners and the technique radar, see **[`ARSENAL.md`](./ARSENAL.md)**.
+For the **37-file payload library** by vuln type, see **[`Payloads/INDEX.md`](./Payloads/INDEX.md)**.
+For **history + per-class deep-dive writeups** (2015–2026 technique radar, recon,
+XSS/SSRF/SQLi/access-control/auth/smuggling/deser/API playbooks), see **[`writeups/`](./writeups/)**.
 
 ---
 

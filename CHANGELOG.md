@@ -1,6 +1,34 @@
 # Changelog
 
-## 5.8.0 — strict send-to-team mode: only machine-confirmed findings (2026)
+## 5.9.0 — payload library + writeups expansion (2026)
+
+Big additive expansion of the *reference* side of the repo (no scanner behavior
+changes). Everything stays authorized-use-only, OOB-confirm-first, and public
+community knowledge — grounded in PortSwigger Research, OWASP, HackTricks,
+PayloadsAllTheThings and disclosed reports.
+
+- **`Payloads/` grew from 7 to 27 vuln classes.** New dedicated, copy-paste payload
+  files with detection → exploitation → confirmation discipline:
+  - Injection: `nosqli`, `ldap_injection`, `xpath_injection`, `ssi_esi`, `crlf`, `email_injection`
+  - Request/parse: `xxe` (consolidated), `request_smuggling`, `host_header`, `web_cache`, `file_upload`, `deserialization`
+  - Access/auth: `idor_bola`, `mass_assignment`, `jwt`, `oauth_saml`, `csrf`, `cors`, `race_conditions`
+  - Client-side: `prototype_pollution`, `clickjacking`
+  - API/modern: `api_testing`, `graphql`, `websocket`, `open_redirect`
+  - Modern surface & supply chain (2023-2026): `llm_ai` (prompt injection /
+    agent-tool abuse / AI-output XSS), `client_side` (DOM XSS sinks / postMessage /
+    DOM clobbering / CSS injection / CSPT), `business_logic`, `subdomain_takeover`,
+    `dependency_confusion`. Existing `xss`/`sqli` also gained 2020-2026 sections
+    (mXSS, markdown sinks; JSON-SQLi, OOB exfil, stacked-query RCE).
+  - New **`Payloads/INDEX.md`** maps every file by class + impact. (37 payload files total.)
+- **New `writeups/` library** — the *why* behind the payloads:
+  - `technique-radar-2015-2026.md` — year-by-year history of the community's #1
+    web hacking technique, the dominant theme each year, the landmark CVEs, and the
+    hunt-today takeaway (verified against PortSwigger's Top 10 archive).
+  - Per-class deep dives: `recon-playbook`, `xss`, `ssrf`, `sqli`, `access-control`,
+    `auth-jwt-oauth-saml`, `request-smuggling-desync`, `deserialization-rce`, `api-graphql`.
+- README structure + index updated to reference the new library.
+
+
 
 - **`--confirmed-only`** — zero-FP send-to-team view: reports ONLY findings the
   scanner machine-confirmed (SSRF with an OOB callback to our listener, a 403/ACL

@@ -130,6 +130,12 @@ subfinder -d target.com -silent | anew subs.txt | notify -silent
 
 ## 2. Payloads by Class
 
+> This section is the quick-reference. The **full per-class payload library** (37
+> files, copy-paste ready) is indexed in [`Payloads/INDEX.md`](./Payloads/INDEX.md), the
+> **landmark-techniques-by-year (2015→2026)** map is in
+> [`writeups/technique-radar-2015-2026.md`](./writeups/technique-radar-2015-2026.md), and
+> per-class deep dives live in [`writeups/`](./writeups/README.md).
+
 ### XSS
 ```html
 <!-- probes -->

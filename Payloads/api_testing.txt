@@ -1,0 +1,65 @@
+# REST / API Testing Cheatsheet (OWASP API Security Top 10)
+# APIs are where most modern bounties live. This is the per-endpoint checklist +
+# the tricks that turn a boring endpoint into a finding. Authorized targets only.
+
+# ── Discover the API surface ───────────────────────────────────────────────────
+# - Swagger/OpenAPI:   /swagger /swagger-ui /swagger.json /openapi.json /v3/api-docs
+#                      /api-docs /api/swagger.json /docs /redoc
+# - Postman collections leaked on the web; GraphQL at /graphql (see graphql.txt)
+# - JS bundles: route tables, fetch()/axios calls, base URLs (jsluice, LinkFinder)
+# - Old versions: /v1 /v2 /v3 /beta /internal /legacy — older = weaker authz
+# - Mobile: decompile APK/IPA for endpoints + hardcoded keys (apktool, mobsf)
+
+# ── API1 BOLA / API5 BFLA (object & function-level authz) ─────────────────────
+# → see idor_bola.txt. The dominant API bug. Always use two accounts.
+
+# ── API2 Broken Authentication ────────────────────────────────────────────────
+# Weak/absent JWT checks (jwt.txt), no rate limit on login/OTP, token in URL,
+# API keys that never expire, basic-auth over cleartext, predictable reset tokens,
+# refresh-token reuse after logout. Brute via GraphQL alias batching (graphql.txt).
+
+# ── API3 Broken Object Property Level (excess data + mass assignment) ─────────
+# Response returns MORE fields than the UI shows (PII, internal flags, other users'
+# data in a list) → excessive data exposure. Writing extra fields → mass_assignment.txt.
+
+# ── API4 Resource Consumption (rate limit / DoS) ──────────────────────────────
+# No pagination cap (?limit=1000000), no rate limit on expensive ops, file/image
+# processing amplification, GraphQL depth (graphql.txt). Report within scope.
+
+# ── API6 Business Flow abuse ───────────────────────────────────────────────────
+# Automate a flow meant to be manual: bulk coupon redeem, scalping, mass signup,
+# referral farming, negative quantities, step-skipping in checkout/approval.
+
+# ── API7 SSRF ───────────────────────────────────────────────────────────────────
+# url/webhook/callback/import/preview params → see ssrf.txt. Webhooks are the
+# classic API SSRF sink.
+
+# ── API8 Misconfiguration ───────────────────────────────────────────────────────
+# CORS (cors.txt), verbose errors/stack traces, debug endpoints, default creds,
+# missing TLS, HTTP methods (TRACE/PUT enabled), unneeded OPTIONS data.
+
+# ── API9 Improper Inventory ──────────────────────────────────────────────────────
+# Shadow/zombie APIs: staging.api., api-dev., old hosts, /internal reachable
+# externally, undocumented versions. Diff hosts for the one that forgot authz.
+
+# ── API10 Unsafe Consumption of 3rd-party APIs ────────────────────────────────
+# The app trusts an upstream it shouldn't; inject through the data it ingests.
+
+# ── Generic per-request fuzz checklist ─────────────────────────────────────────
+# [ ] Strip Authorization header entirely → still 200?
+# [ ] Swap method GET↔POST↔PUT↔DELETE↔PATCH; add X-HTTP-Method-Override
+# [ ] Change Content-Type json↔form↔xml↔text/plain (authz/parse differences)
+# [ ] Add ?debug=true &test=1 &admin=1 &_method=DELETE
+# [ ] Array/object type-confuse a param (id=1 → id[]=1 → id={"$ne":null})
+# [ ] Wrap/nest fields (mass_assignment.txt); add owner/tenant params (idor_bola.txt)
+# [ ] Pagination/limit overflow; negative/huge numbers; 0; -1
+# [ ] Replay with user B's token (Burp Autorize)
+# [ ] Headers: X-Forwarded-For 127.0.0.1, X-Original-URL, X-Forwarded-Host (host_header.txt)
+
+# ── TOOLS ───────────────────────────────────────────────────────────────────
+# Burp + Autorize/AuthMatrix, Postman/newman, ffuf, kiterunner (API route brute),
+# arjun (params), mitmproxy, nuclei (http/exposures, swagger), schemathesis (OpenAPI fuzz).
+
+# ── CONFIRM ───────────────────────────────────────────────────────────────────
+# Prove cross-user/cross-tenant access, an auth bypass, or data exposure with the
+# exact request and the second-account verification.

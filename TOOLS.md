@@ -218,6 +218,15 @@ submission rules), and `bounty_recon.py` automates a large slice of it.
 | **Directory traversal** | `wireghoul/dotdotpwn` · 🧩 `bayotop/off-by-slash` (NGINX alias) |
 | **postMessage** | 🧩 `fransr/postMessage-tracker` |
 | **CSP bypass** | `renniepak/CSPBypass` · `zigoo0/JSONBee` |
+| **Prototype pollution** | 🧩 DOM Invader (Burp) · `dwisiswant0/ppfuzz` · `kleiton0x00/ppmap` · `msrkp/PPScan` |
+| **LFI / traversal + filter chains** | `hansmach1ne/LFImap` · `synacktiv/php_filter_chains_oob` · `wireghoul/dotdotpwn` |
+| **Dependency confusion / supply chain** | `visma-prodsec/confused` · `praetorian-inc/gato` · `zizmorcore/zizmor` |
+| **LLM / AI app testing** | `NVIDIA/garak` (LLM vuln scanner) · `Azure/PyRIT` · `promptfoo/promptfoo` · `protectai/rebuff` · `leondz/garak` · Burp AI / "AI prompt fuzzer" |
+
+> **Testing an AI/LLM feature?** See [`Payloads/llm_ai.txt`](./Payloads/llm_ai.txt) for
+> prompt-injection, insecure-output (AI→XSS), and agent/tool-abuse payloads. Garak and
+> promptfoo automate jailbreak/injection probes; the real bounties are the *technical*
+> impacts (XSS/SSRF/RCE via output or tools, cross-tenant data leak), not off-policy text.
 
 ## 13 · Cloud, buckets & origin-IP
 | Tool | Repo | Notes |

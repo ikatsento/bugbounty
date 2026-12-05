@@ -1,0 +1,56 @@
+# Race Conditions / TOCTOU — limit-overrun, state-machine, single-packet attack
+# Send N requests so close together they hit the same window before the app
+# settles state. High-value: coupon/credit reuse, balance double-spend, 2FA/OTP
+# bypass, approval races. Authorized targets only; keep N small, clean up after.
+# Primary tool: Burp Repeater "Send group in parallel (single-packet attack)" /
+#   Turbo Intruder (race-single-packet.py). CLI: ffuf/custom with HTTP/2.
+
+# ── Where to hunt ──────────────────────────────────────────────────────────────
+# - "Apply once" actions: promo/gift-card/coupon redeem, referral bonus, voucher
+# - Balance/wallet: withdraw, transfer, purchase (spend the same funds twice)
+# - Limited stock / seat / booking (oversell)
+# - Account state: email/username claim, confirm, verify, "accept invite"
+# - Security: OTP/2FA attempts (reset the counter), password-reset token reuse
+# - Rate limits themselves (overrun the per-X cap)
+
+# ── The single-packet attack (HTTP/2) — the modern technique ──────────────────
+# Kettle 2023: send ~20-30 requests in ONE TCP packet (last byte withheld, then
+# released together) to remove network jitter. In Burp: group the requests →
+# "Send group in parallel" (uses single-packet automatically on HTTP/2).
+
+# ── Turbo Intruder skeleton (race-single-packet) ──────────────────────────────
+# def queueRequests(target, wordlists):
+#     engine = RequestEngine(endpoint=target.endpoint, concurrentConnections=1,
+#                            engine=Engine.BURP2)
+#     for i in range(20):
+#         engine.queue(target.req, gate='race1')
+#     engine.openGate('race1')
+# def handleResponse(req, interesting):
+#     table.add(req)
+
+# ── Limit-overrun example (coupon applied twice) ──────────────────────────────
+# Request (x20 in parallel):
+POST /api/cart/apply-coupon HTTP/2
+Host: target.com
+Cookie: session=...
+Content-Type: application/json
+
+{"code":"SAVE50"}
+# Success = discount applied multiple times / balance goes negative.
+
+# ── OTP / 2FA brute via race (counter not yet incremented) ────────────────────
+# Fire many /verify-otp with different guesses in one packet before the
+# attempt-counter persists. Also: reuse of a single valid reset token in parallel.
+
+# ── State-machine / confirm race ──────────────────────────────────────────────
+# Submit "request withdrawal" and "cancel/confirm" simultaneously; or claim a
+# unique username/email with two different accounts at once (both succeed).
+
+# ── Multi-endpoint (connection-warming) race ──────────────────────────────────
+# When steps are on different endpoints, warm the connection, then release the
+# two dependent requests together (Turbo Intruder connection-warming pattern).
+
+# ── CONFIRM ───────────────────────────────────────────────────────────────────
+# Reproduce the overrun (2+ successes where 1 is allowed) and show the state
+# effect (double credit, negative balance, duplicate claim). Include request count,
+# timing method (single-packet), and the before/after server state.
