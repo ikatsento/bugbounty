@@ -334,11 +334,17 @@ class _UI:
         self.quiet = quiet
 
     # ── ephemeral status line (stderr) ────────────────────────────────────────
+    _TALLY_ORDER = ["Critical", "High", "Medium", "Low"]
+    _TALLY_COL = {"Critical": "\033[31m", "High": "\033[33m",
+                  "Medium": "\033[93m", "Low": "\033[36m"}
+
+    def _tally_plain(self):
+        parts = [f"{self._tally[s]} {s[:4]}" for s in self._TALLY_ORDER if self._tally.get(s)]
+        return ("  " + " ".join(parts)) if parts else ""
+
     def _tally_str(self):
-        order = [("Critical", "\033[31m"), ("High", "\033[33m"),
-                 ("Medium", "\033[93m"), ("Low", "\033[36m")]
-        parts = [f"{c}{self._tally[s]} {s[:4]}\033[0m"
-                 for s, c in order if self._tally.get(s)]
+        parts = [f"{self._TALLY_COL[s]}{self._tally[s]} {s[:4]}\033[0m"
+                 for s in self._TALLY_ORDER if self._tally.get(s)]
         return ("  " + " ".join(parts)) if parts else ""
 
     def _clear_status(self):
@@ -356,14 +362,18 @@ class _UI:
             cols = shutil.get_terminal_size().columns
         except Exception:
             cols = 100
-        txt = _strip_markup(msg).replace("\n", " ")
-        line = f"\033[36m{frame}\033[0m {txt}{self._tally_str()}"
-        # crude width clamp (ignores the ANSI we added, close enough)
-        plain = f"{frame} {txt}"
-        if len(plain) > cols - 2:
-            txt = txt[: max(0, cols - 6)] + "…"
-            line = f"\033[36m{frame}\033[0m {txt}{self._tally_str()}"
-        sys.stderr.write("\r\033[2K" + line)
+        cols = max(20, cols)
+        txt = _strip_markup(msg).replace("\n", " ").replace("\r", " ")
+        # Budget the VISIBLE width (frame + space + txt + tally) so the colored
+        # severity tally never pushes the line past the terminal edge and wraps.
+        tally_len = len(self._tally_plain())
+        tally = self._tally_str()
+        budget = cols - 2 - tally_len
+        if budget < 12:            # too narrow for both → drop the tally entirely
+            tally, budget = "", cols - 2
+        if len(txt) > budget:
+            txt = txt[: max(1, budget - 1)] + "…"
+        sys.stderr.write("\r\033[2K" + f"\033[36m{frame}\033[0m {txt}{tally}")
         sys.stderr.flush()
         self._status_on = True
 
@@ -461,7 +471,7 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-VERSION  = "5.9.10"
+VERSION  = "5.9.11"
 TIMEOUT  = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 BROWSER_HEADERS = {
@@ -5214,6 +5224,7 @@ def combine_reports(src_dir: Path, out_dir: Path, stem: str,
             merged.ai_analysis = ai_deep_analysis(merged, provider, model)
         except Exception:
             pass
+        ui._clear_status()
     md = out_dir / f"{stem}.md"
     generate_markdown(merged, md)
     generate_json(merged, out_dir / f"{stem}.json")
@@ -6089,6 +6100,7 @@ def run_ai_triage(findings: list, provider: str, model: str, min_sev: str = "Med
     cutoff = order.get(min_sev, 2)
     queue = [f for f in findings if order.get(f.get("severity","Info"),4) <= cutoff]
     results = []
+    ui.phase("AI Triage")   # own the status label so it isn't the stale "Verification…"
     for i, f in enumerate(queue, 1):
         console.print(f"  [{i}/{len(queue)}] triaging: {(f.get('title') or 'finding')[:60]}"
                       if not HAS_RICH else f"  [dim][{i}/{len(queue)}][/dim] {(f.get('title') or 'finding')[:60]}")
@@ -7556,6 +7568,7 @@ def main():
                 ui._clear_status()
                 RAW.rule(f"[bold magenta]AI TRIAGE ({provider}/{model})") if HAS_RICH else RAW.print(f"\n=== AI TRIAGE ({provider}/{model})")
                 result.ai_triage = run_ai_triage(all_findings, provider, model, args.ai_min_sev)
+                ui._clear_status()
                 confirmed = [t for t in result.ai_triage if t.get("decision") == "CONFIRMED"]
                 RAW.print(f"  ✅ Confirmed: {len(confirmed)} | ❌ Rejected: "
                           f"{sum(1 for t in result.ai_triage if t.get('decision')=='REJECTED')} | "

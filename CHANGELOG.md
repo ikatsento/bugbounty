@@ -1,5 +1,20 @@
 # Changelog
 
+## 5.9.11 — status-line fixes + merge main (2026)
+
+- **Status line no longer bleeds/wraps.** The live spinner budgets the full visible
+  width — frame + text + the `2 Crit 8 High …` severity tally — so the tally is never
+  pushed past the terminal edge (that caused the `11 Medi 5 L` overflow). The message is
+  truncated with `…`; the tally is dropped only when the terminal is too narrow for both.
+- **AI triage shows its own label.** `run_ai_triage` now sets the `AI Triage` phase, so
+  the status stops reading the stale `Verification — re-testing findings` while triaging.
+- Added `ui._clear_status()` before printing AI-triage results and after the combined AI
+  pass, so section headers/results don't render on top of a live status line.
+- Merged `origin/main` (v5.4 "clean findings-only terminal UI", #19) into the branch and
+  resolved `CHANGELOG.md` / `bounty_recon.py` in favour of this branch (the superset),
+  clearing the PR's merge conflicts.
+- VERSION → 5.9.11.
+
 ## 5.9.10 — EVERYTHING: one report only, AI over the combined result (2026)
 
 The menu's EVERYTHING flow now behaves like a single scan that happens to cover
